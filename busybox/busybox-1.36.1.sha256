@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Murus contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# BusyBox 1.36.1 upstream release tarball provenance (GPL-2.0).
+# Model: official release tarball + SHA-256 + config (no BusyBox fork).
+#
+# Upstream URL: https://busybox.net/downloads/busybox-1.36.1.tar.bz2
+# Mirror URL:   https://mirrors.tuna.tsinghua.edu.cn/busybox/1.36.1/busybox-1.36.1.tar.bz2
+# Upstream tag: 1_36_1
+# Retrieved:    2026-12-16
+# Verified:     2026-12-19
+#
+b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314  busybox-1.36.1.tar.bz2

@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Murus contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Service-VM-only /init. The shared common Image uses guests/rootfs/init,
+# which selects the role from "murus.role=service" on the kernel command line.
+# This separate entry point is used when the service VM is assembled on its
+# own (for example with the service-only rootfs/initramfs variant).
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+mount -n -t proc proc /proc 2>/dev/null || true
+mount -n -t sysfs sysfs /sys 2>/dev/null || true
+mount -n -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mount -n -t tmpfs tmpfs /tmp 2>/dev/null || true
+
+echo "[service] linux booted"
+
+# Future virtio backend process (virtio-mmio register emulation and
+# virtqueue handling). No backend binary is shipped in M3; /usr/bin is reserved
+# so a compiled backend can be overlaid without changing init.
+if [ -x /usr/bin/murus-service ]; then
+    echo "[service] starting /usr/bin/murus-service"
+    exec /usr/bin/murus-service
+fi
+
+# No systemd: stay alive as PID 1 once the backend is absent or exits.
+while :; do
+    sleep 3600
+done
