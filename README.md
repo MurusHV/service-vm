@@ -32,7 +32,7 @@ the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
 
 - `busybox/murus-busybox.config` — full BusyBox 1.36.1 `.config` with
   `CONFIG_STATIC=y`, ash/sh, mount, mdev, ip, ifconfig, udhcpc, sleep,
-  switch_root and the standard diagnostic applets.
+  switch_root and the standard utility applets.
 - `busybox/busybox-1.36.1.sha256` — upstream URL, mirror, tag and SHA-256.
 - `rootfs/init` — service-VM init. Mounts proc/sys/dev/tmpfs, prints
   `[service] linux booted`, execs `/usr/bin/murus-service` when present, and
@@ -42,17 +42,20 @@ the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
   loads `/rootfs.ext2` into a 64 MiB RAM disk, and serves virtio-blk,
   virtio-net (ARP and ICMP echo for internal peer `10.0.2.2`) and virtio-vsock
   (CID 2 echo server on port 1234). Queue setup comes from the device queue
-  shadows at `0x200 + q*0x40`; completions interrupt the owner through
-  `InterruptStatus`. Murus passes one generic `murus.virtio=<base>` bootarg per
-  device in configuration order (`blk`, `net`, `vsock`); the daemon maps them
-  in that order and also accepts named `murus.virtio_blk/net/vsock=` tokens,
-  which take precedence. Peer RAM is mapped through `/dev/mem` as Device memory
-  in this guest, so descriptor payloads are copied with byte-wise volatile
-  loads/stores; a wide unaligned access would raise SIGBUS even when the address
-  is backed by Normal memory at stage 2. The daemon installs temporary
+  shadows at `0x200 + q*0x40`; completions interrupt the owner by writing
+  `InterruptStatus` through the read-only notification alias. Murus passes one
+  generic `murus.virtio=<base>` and `murus.virtio_notify=<alias>` bootarg pair
+  per device in configuration order (`blk`, `net`, `vsock`), with the alias at
+  `reg_base+0x01000000`; the daemon maps both and also accepts named
+  `murus.virtio_blk/net/vsock=` and
+  `murus.virtio_notify_blk/net/vsock=` tokens, which take precedence. The
+  canonical registers stay read-write for reads and queue shadows; only the
+  alias is used for interrupts. Peer RAM is mapped through `/dev/mem` as Device
+  memory in this guest, so descriptor payloads are copied with byte-wise
+  volatile loads/stores; a wide unaligned access would raise SIGBUS even when
+  the address is backed by Normal memory at stage 2. The daemon installs
   SIGBUS/SIGSEGV diagnostics (fault address, PC, current step and whether the
-  address is in peer RAM or an MMIO register page) plus first-packet net/vsock
-  debug lines for bring-up. Licensed Apache-2.0.
+  address is in peer RAM or an MMIO/notify page). Licensed Apache-2.0.
 - `rootfs/usr/bin/README.md` — explains that `/usr/bin/murus-service` is the
   backend path. The compiled daemon is supplied as `tarball/m3/murus-service`
   and overlaid into both the rootfs and the initramfs by the `guests` build;

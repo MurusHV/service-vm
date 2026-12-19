@@ -4,8 +4,11 @@
  * Murus M3 service VM backend.
  *
  * The service VM is a Linux guest. This daemon maps the virtio-mmio register
- * pages (writes are trapped by stage 2 and applied to the owning ADAS guest)
- * and the peer ADAS VM's RAM through /dev/mem. It serves three devices:
+ * pages read-write and the peer ADAS VM's RAM through /dev/mem. For each
+ * device Murus also maps a read-only notification alias at reg_base+0x01000000;
+ * stage 2 traps writes to that alias and forwards InterruptStatus writes to the
+ * owning ADAS guest. The canonical page stays writable for reads and queue
+ * shadow updates. It serves three devices:
  *
  *   blk   (device ID 2,  reg 0x0b000000): virtio-blk from a 64 MiB RAM disk
  *   net   (device ID 1,  reg 0x0b001000): internal 10.0.2.2 ARP/ICMP peer
@@ -14,8 +17,9 @@
  * Device feature negotiation and queue setup are handled by the ADAS guest
  * driver directly on its read-only view of the register page. The service
  * backend reads the queue shadows at 0x200 + q*0x40, consumes the standard
- * split virtqueues in peer RAM and signals the owner through InterruptStatus
- * (offset 0x060, write 1). This process never needs the queue-selector window.
+ * split virtqueues in peer RAM and signals the owner by writing 1 to
+ * InterruptStatus (offset 0x060) through the notification alias. This process
+ * never needs the queue-selector window.
  *
  * Queues (q0, q1, q2):
  *   blk   q0 request
@@ -210,14 +214,16 @@ struct device_state {
     enum device_kind kind;
     unsigned nqueues;
     uint64_t reg_pa;
+    uint64_t notify_pa;
     volatile uint8_t *regs;
+    volatile uint8_t *notify;
     struct queue_state q[MAX_QUEUES];
 };
 
 static struct device_state devices[DEV_COUNT] = {
-    {"blk", DEV_BLK, 1, 0x0b000000ull, NULL, {{0}}},
-    {"net", DEV_NET, 2, 0x0b001000ull, NULL, {{0}}},
-    {"vsock", DEV_VSOCK, 3, 0x0b002000ull, NULL, {{0}}},
+    {"blk", DEV_BLK, 1, 0x0b000000ull, 0, NULL, NULL, {{0}}},
+    {"net", DEV_NET, 2, 0x0b001000ull, 0, NULL, NULL, {{0}}},
+    {"vsock", DEV_VSOCK, 3, 0x0b002000ull, 0, NULL, NULL, {{0}}},
 };
 
 static uint8_t *peer;
@@ -233,13 +239,10 @@ static const uint8_t host_mac[6] = {
 };
 static const uint8_t host_ip[4] = {10, 0, 2, 2};
 
-/* Temporary debugging state: the crash handler reports what job was running
- * and translates the faulting virtual address back to peer RAM or an MMIO
- * register page. */
+/* Crash diagnostics: the handler reports what job was running and translates
+ * the faulting virtual address back to peer RAM or an MMIO register page. */
 static const char *volatile crash_step = "startup";
 static uint64_t volatile crash_phys;
-static unsigned net_debug_left = 8;
-static unsigned vsock_debug_left = 4;
 
 static size_t crash_append(char *buf, size_t cap, size_t off, const char *s) {
     while (*s && off + 1 < cap) {
@@ -316,6 +319,14 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                 addr < (uintptr_t)devices[i].regs + PAGE_SIZE) {
                 region = devices[i].name;
                 phys = devices[i].reg_pa + (uint64_t)(addr - (uintptr_t)devices[i].regs);
+                have_phys = true;
+                break;
+            }
+            if (devices[i].notify &&
+                addr >= (uintptr_t)devices[i].notify &&
+                addr < (uintptr_t)devices[i].notify + PAGE_SIZE) {
+                region = "notify";
+                phys = devices[i].notify_pa + (uint64_t)(addr - (uintptr_t)devices[i].notify);
                 have_phys = true;
                 break;
             }
@@ -431,14 +442,19 @@ static void parse_cmdline(void) {
         return;
     }
     /*
-     * Murus emits one generic `murus.virtio=<base>` token per device in
-     * configuration order (blk, net, vsock), followed by the peer RAM range.
-     * Named `murus.virtio_blk/net/vsock=` tokens remain available for manual
-     * bring-up and take precedence over the generic list.
+     * Murus emits one generic `murus.virtio=<base>` token and one
+     * `murus.virtio_notify=<alias>` token per device in configuration order
+     * (blk, net, vsock), interleaved with the peer RAM range. Named
+     * `murus.virtio_blk/net/vsock=` and corresponding
+     * `murus.virtio_notify_blk/net/vsock=` tokens remain available for manual
+     * bring-up and take precedence over the generic lists.
      */
     uint64_t generic[DEV_COUNT];
+    uint64_t generic_notify[DEV_COUNT];
     unsigned generic_count = 0;
+    unsigned generic_notify_count = 0;
     bool named[DEV_COUNT] = {false, false, false};
+    bool named_notify[DEV_COUNT] = {false, false, false};
     char *save = NULL;
     for (char *tok = strtok_r(cmdline, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
         if (strncmp(tok, "murus.peer_ram=", 15) == 0) {
@@ -451,6 +467,11 @@ static void parse_cmdline(void) {
             unsigned long long x = strtoull(tok + 13, NULL, 0);
             if (x && generic_count < DEV_COUNT) {
                 generic[generic_count++] = x;
+            }
+        } else if (strncmp(tok, "murus.virtio_notify=", 20) == 0) {
+            unsigned long long x = strtoull(tok + 20, NULL, 0);
+            if (x && generic_notify_count < DEV_COUNT) {
+                generic_notify[generic_notify_count++] = x;
             }
         } else if (strncmp(tok, "murus.virtio_blk=", 17) == 0) {
             unsigned long long x = strtoull(tok + 17, NULL, 0);
@@ -470,6 +491,24 @@ static void parse_cmdline(void) {
                 devices[DEV_VSOCK].reg_pa = x;
                 named[DEV_VSOCK] = true;
             }
+        } else if (strncmp(tok, "murus.virtio_notify_blk=", 24) == 0) {
+            unsigned long long x = strtoull(tok + 24, NULL, 0);
+            if (x) {
+                devices[DEV_BLK].notify_pa = x;
+                named_notify[DEV_BLK] = true;
+            }
+        } else if (strncmp(tok, "murus.virtio_notify_net=", 24) == 0) {
+            unsigned long long x = strtoull(tok + 24, NULL, 0);
+            if (x) {
+                devices[DEV_NET].notify_pa = x;
+                named_notify[DEV_NET] = true;
+            }
+        } else if (strncmp(tok, "murus.virtio_notify_vsock=", 26) == 0) {
+            unsigned long long x = strtoull(tok + 26, NULL, 0);
+            if (x) {
+                devices[DEV_VSOCK].notify_pa = x;
+                named_notify[DEV_VSOCK] = true;
+            }
         }
     }
     /* Generic tokens fill the unnamed devices in blk, net, vsock order. */
@@ -477,6 +516,12 @@ static void parse_cmdline(void) {
     for (unsigned i = 0; i < DEV_COUNT; i++) {
         if (!named[i] && gi < generic_count) {
             devices[i].reg_pa = generic[gi++];
+        }
+    }
+    unsigned ni = 0;
+    for (unsigned i = 0; i < DEV_COUNT; i++) {
+        if (!named_notify[i] && ni < generic_notify_count) {
+            devices[i].notify_pa = generic_notify[ni++];
         }
     }
     free(cmdline);
@@ -504,16 +549,47 @@ static void map_regions(void) {
                     devices[i].name, (unsigned long long)devices[i].reg_pa,
                     strerror(errno));
             devices[i].regs = NULL;
-            continue;
+        } else {
+            devices[i].regs = r;
         }
-        devices[i].regs = r;
+
+        /*
+         * The notification alias is mapped writable at stage 1; Murus maps it
+         * read-only at stage 2, so writes trap and InterruptStatus writes are
+         * forwarded to the owning ADAS guest. Older bootarg sets
+         * without a notify token fall back to the canonical page so QEMU and
+         * manual bring-up still work.
+         */
+        if (devices[i].notify_pa) {
+            void *n = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
+                           fd, (off_t)devices[i].notify_pa);
+            if (n == MAP_FAILED) {
+                fprintf(stderr, "[murus-service] mmap %s notify 0x%llx: %s\n",
+                        devices[i].name,
+                        (unsigned long long)devices[i].notify_pa,
+                        strerror(errno));
+                close(fd);
+                _exit(1);
+            }
+            devices[i].notify = n;
+        } else {
+            devices[i].notify_pa = devices[i].reg_pa;
+            devices[i].notify = devices[i].regs;
+            fprintf(stderr,
+                    "[murus-service] %s notify alias missing; using canonical regs\n",
+                    devices[i].name);
+        }
     }
     close(fd);
     fprintf(stderr,
-            "[murus-service] regs blk=0x%llx net=0x%llx vsock=0x%llx peer=0x%llx:%llu\n",
+            "[murus-service] regs blk=0x%llx net=0x%llx vsock=0x%llx "
+            "notify blk=0x%llx net=0x%llx vsock=0x%llx peer=0x%llx:%llu\n",
             (unsigned long long)devices[DEV_BLK].reg_pa,
             (unsigned long long)devices[DEV_NET].reg_pa,
             (unsigned long long)devices[DEV_VSOCK].reg_pa,
+            (unsigned long long)devices[DEV_BLK].notify_pa,
+            (unsigned long long)devices[DEV_NET].notify_pa,
+            (unsigned long long)devices[DEV_VSOCK].notify_pa,
             (unsigned long long)peer_base, (unsigned long long)peer_size);
 }
 
@@ -635,7 +711,9 @@ static void complete(struct device_state *dev, struct queue_state *q,
     __sync_synchronize();
     v->used->idx = (uint16_t)(idx + 1);
     __sync_synchronize();
-    wr32_at(dev->regs, REG_INTERRUPT_STATUS, 1u);
+    if (dev->notify) {
+        wr32_at(dev->notify, REG_INTERRUPT_STATUS, 1u);
+    }
 }
 
 static bool gather_chain(struct queue_view *v, const uint16_t *chain,
@@ -669,10 +747,6 @@ static bool rx_send(struct device_state *dev, unsigned qi, const uint8_t *data, 
     }
     __sync_synchronize();
     if (q->last_avail == v.avail->idx) {
-        if (net_debug_left && dev->kind == DEV_NET) {
-            fprintf(stderr, "[murus-service] net rx empty avail=%u last=%u\n",
-                    (unsigned)v.avail->idx, (unsigned)q->last_avail);
-        }
         return false;
     }
     uint16_t head = v.avail->ring[q->last_avail % q->qnum];
@@ -706,9 +780,6 @@ static bool rx_send(struct device_state *dev, unsigned qi, const uint8_t *data, 
         return false;
     }
     complete(dev, q, &v, head, (uint32_t)len);
-    if (net_debug_left && dev->kind == DEV_NET) {
-        fprintf(stderr, "[murus-service] net rx sent len=%zu qnum=%u\n", len, (unsigned)q->qnum);
-    }
     return true;
 }
 
@@ -892,15 +963,10 @@ static bool net_reply_icmp(struct device_state *dev, const struct eth_hdr *eth, 
 
 static void process_net_tx(struct device_state *dev, struct queue_state *q,
                            struct queue_view *v, uint16_t head) {
-    bool dbg = net_debug_left != 0;
     uint16_t chain[MAX_CHAIN];
     size_t n = desc_chain(v->desc, q->qnum, head, chain, MAX_CHAIN);
     if (n == 0) {
         return;
-    }
-    if (dbg) {
-        fprintf(stderr, "[murus-service] net tx head=%u descs=%zu\n",
-                (unsigned)head, n);
     }
     size_t total = 0;
     crash_step = "net_tx";
@@ -910,10 +976,6 @@ static void process_net_tx(struct device_state *dev, struct queue_state *q,
             (const struct eth_hdr *)(gather_buf + VIRTIO_NET_HDR_LEN);
         size_t frame_len = total - VIRTIO_NET_HDR_LEN;
         uint16_t type = ntohs(eth->type);
-        if (dbg) {
-            fprintf(stderr, "[murus-service] net tx total=%zu eth=0x%04x\n",
-                    total, (unsigned)type);
-        }
         crash_step = "net_reply";
         if (type == 0x0806) {
             (void)net_reply_arp(dev, eth, frame_len);
@@ -922,12 +984,6 @@ static void process_net_tx(struct device_state *dev, struct queue_state *q,
         }
     }
     complete(dev, q, v, head, 0);
-    if (dbg) {
-        fprintf(stderr, "[murus-service] net tx done head=%u\n", (unsigned)head);
-        if (net_debug_left) {
-            net_debug_left--;
-        }
-    }
 }
 
 static bool poll_net(struct device_state *dev) {
@@ -990,11 +1046,6 @@ static void process_vsock_tx(struct device_state *dev, struct queue_state *q,
         const struct virtio_vsock_hdr *h =
             (const struct virtio_vsock_hdr *)gather_buf;
         uint32_t payload_len = h->len;
-        if (vsock_debug_left && h->type == VIRTIO_VSOCK_TYPE_STREAM) {
-            fprintf(stderr, "[murus-service] vsock tx head=%u op=%u len=%u\n",
-                    (unsigned)head, (unsigned)h->op, (unsigned)payload_len);
-            vsock_debug_left--;
-        }
         if (payload_len <= total - sizeof *h && h->type == VIRTIO_VSOCK_TYPE_STREAM &&
             h->dst_cid == VSOCK_CID_HOST && h->dst_port == VSOCK_PORT_ECHO) {
             const uint8_t *payload = gather_buf + sizeof *h;
