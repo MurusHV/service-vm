@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Murus contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# Build outputs and local caches
+/build/
+/out/
+*.o
+*.a
+*.cpio
+*.cpio.gz
+*.img
+.DS_Store

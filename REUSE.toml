@@ -1,0 +1,10 @@
+version = 1
+SPDX-PackageName = "service-vm"
+SPDX-PackageSupplier = "Murus contributors <https://github.com/MurusHV/service-vm>"
+SPDX-PackageDownloadLocation = "https://github.com/MurusHV/service-vm"
+
+[[annotations]]
+path = "LICENSE"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Murus contributors"
+SPDX-License-Identifier = "Apache-2.0"
