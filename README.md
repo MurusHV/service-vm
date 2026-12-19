@@ -46,7 +46,13 @@ the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
   `InterruptStatus`. Murus passes one generic `murus.virtio=<base>` bootarg per
   device in configuration order (`blk`, `net`, `vsock`); the daemon maps them
   in that order and also accepts named `murus.virtio_blk/net/vsock=` tokens,
-  which take precedence. Licensed Apache-2.0.
+  which take precedence. Peer RAM is mapped through `/dev/mem` as Device memory
+  in this guest, so descriptor payloads are copied with byte-wise volatile
+  loads/stores; a wide unaligned access would raise SIGBUS even when the address
+  is backed by Normal memory at stage 2. The daemon installs temporary
+  SIGBUS/SIGSEGV diagnostics (fault address, PC, current step and whether the
+  address is in peer RAM or an MMIO register page) plus first-packet net/vsock
+  debug lines for bring-up. Licensed Apache-2.0.
 - `rootfs/usr/bin/README.md` — explains that `/usr/bin/murus-service` is the
   backend path. The compiled daemon is supplied as `tarball/m3/murus-service`
   and overlaid into both the rootfs and the initramfs by the `guests` build;

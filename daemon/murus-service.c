@@ -33,6 +33,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -41,6 +42,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #define PAGE_SIZE 4096u
@@ -231,6 +233,119 @@ static const uint8_t host_mac[6] = {
 };
 static const uint8_t host_ip[4] = {10, 0, 2, 2};
 
+/* Temporary debugging state: the crash handler reports what job was running
+ * and translates the faulting virtual address back to peer RAM or an MMIO
+ * register page. */
+static const char *volatile crash_step = "startup";
+static uint64_t volatile crash_phys;
+static unsigned net_debug_left = 8;
+static unsigned vsock_debug_left = 4;
+
+static size_t crash_append(char *buf, size_t cap, size_t off, const char *s) {
+    while (*s && off + 1 < cap) {
+        buf[off++] = *s++;
+    }
+    return off;
+}
+
+static size_t crash_dec(char *buf, size_t cap, size_t off, unsigned v) {
+    char tmp[16];
+    size_t n = 0;
+    if (v == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (v && n < sizeof tmp) {
+            tmp[n++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+    }
+    while (n && off + 1 < cap) {
+        buf[off++] = tmp[--n];
+    }
+    return off;
+}
+
+static size_t crash_hex(char *buf, size_t cap, size_t off, uint64_t v) {
+    static const char digits[] = "0123456789abcdef";
+    char tmp[16];
+    size_t n = 0;
+    if (v == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (v && n < sizeof tmp) {
+            tmp[n++] = digits[v & 0xfu];
+            v >>= 4;
+        }
+    }
+    while (n && off + 1 < cap) {
+        buf[off++] = tmp[--n];
+    }
+    return off;
+}
+
+static void crash_handler(int sig, siginfo_t *si, void *ctx) {
+    char buf[512];
+    size_t off = 0;
+    uintptr_t addr = (uintptr_t)si->si_addr;
+    uintptr_t pc = 0;
+    uint64_t phys = 0;
+    bool have_phys = false;
+    const char *region = "other";
+
+#if defined(__aarch64__)
+    if (ctx) {
+        pc = (uintptr_t)((ucontext_t *)ctx)->uc_mcontext.pc;
+    }
+#endif
+    off = crash_append(buf, sizeof buf, off, "[murus-service] FATAL signal=");
+    off = crash_dec(buf, sizeof buf, off, (unsigned)sig);
+    off = crash_append(buf, sizeof buf, off, " addr=0x");
+    off = crash_hex(buf, sizeof buf, off, (uint64_t)addr);
+    off = crash_append(buf, sizeof buf, off, " pc=0x");
+    off = crash_hex(buf, sizeof buf, off, (uint64_t)pc);
+    off = crash_append(buf, sizeof buf, off, " step=");
+    off = crash_append(buf, sizeof buf, off, (const char *)crash_step);
+    if (peer && addr >= (uintptr_t)peer && addr < (uintptr_t)peer + peer_size) {
+        region = "peer";
+        phys = peer_base + (uint64_t)(addr - (uintptr_t)peer);
+        have_phys = true;
+    } else {
+        for (unsigned i = 0; i < DEV_COUNT; i++) {
+            if (devices[i].regs &&
+                addr >= (uintptr_t)devices[i].regs &&
+                addr < (uintptr_t)devices[i].regs + PAGE_SIZE) {
+                region = devices[i].name;
+                phys = devices[i].reg_pa + (uint64_t)(addr - (uintptr_t)devices[i].regs);
+                have_phys = true;
+                break;
+            }
+        }
+    }
+    off = crash_append(buf, sizeof buf, off, " region=");
+    off = crash_append(buf, sizeof buf, off, region);
+    if (have_phys) {
+        off = crash_append(buf, sizeof buf, off, " phys=0x");
+        off = crash_hex(buf, sizeof buf, off, phys);
+    }
+    off = crash_append(buf, sizeof buf, off, " last_phys=0x");
+    off = crash_hex(buf, sizeof buf, off, (uint64_t)crash_phys);
+    off = crash_append(buf, sizeof buf, off, "\n");
+    (void)!write(STDERR_FILENO, buf, off);
+    signal(sig, SIG_DFL);
+    raise(sig);
+    _exit(128 + sig);
+}
+
+static void install_crash_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = crash_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGSEGV, &sa, NULL);
+}
+
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
 #error "murus-service assumes a little-endian host"
 #endif
@@ -257,6 +372,37 @@ static void *peer_ptr(uint64_t phys, uint64_t len) {
         return NULL;
     }
     return peer + (phys - peer_base);
+}
+
+/*
+ * /dev/mem maps the peer's RAM as Device memory in this guest (stage 2 still
+ * backs it with Normal memory). Unaligned wide accesses to Device memory are
+ * not permitted, and peer descriptors may point at 2-byte-aligned buffers, so
+ * every bulk peer access goes through byte-wise volatile loads/stores.
+ */
+static bool peer_copy_from(void *dst, uint64_t phys, size_t len) {
+    volatile uint8_t *p = peer_ptr(phys, len);
+    if (!p) {
+        return false;
+    }
+    uint8_t *d = dst;
+    for (size_t i = 0; i < len; i++) {
+        d[i] = p[i];
+    }
+    return true;
+}
+
+static bool peer_copy_to(uint64_t phys, const void *src, size_t len) {
+    volatile uint8_t *p = peer_ptr(phys, len);
+    if (!p) {
+        return false;
+    }
+    const uint8_t *s = src;
+    for (size_t i = 0; i < len; i++) {
+        p[i] = s[i];
+    }
+    __sync_synchronize();
+    return true;
 }
 
 static char *read_text(const char *path) {
@@ -404,6 +550,7 @@ static void load_ramdisk(void) {
 static bool queue_refresh(struct device_state *dev, unsigned qi, struct queue_view *v) {
     struct queue_state *q = &dev->q[qi];
     uint32_t ready;
+    crash_step = "queue_refresh";
     if (!dev->regs) {
         return false;
     }
@@ -480,6 +627,7 @@ static size_t desc_chain(const struct vring_desc *table, uint16_t qnum, uint16_t
 
 static void complete(struct device_state *dev, struct queue_state *q,
                      struct queue_view *v, uint16_t head, uint32_t len) {
+    crash_step = "complete";
     __sync_synchronize();
     uint16_t idx = v->used->idx;
     v->used->ring[idx % q->qnum].id = head;
@@ -501,11 +649,11 @@ static bool gather_chain(struct queue_view *v, const uint16_t *chain,
         if (d->len > cap - off) {
             return false;
         }
-        void *p = peer_ptr(d->addr, d->len);
-        if (!p) {
+        crash_step = "gather_peer";
+        crash_phys = d->addr;
+        if (!peer_copy_from(out + off, d->addr, d->len)) {
             return false;
         }
-        memcpy(out + off, p, d->len);
         off += d->len;
     }
     *total_out = off;
@@ -515,11 +663,16 @@ static bool gather_chain(struct queue_view *v, const uint16_t *chain,
 static bool rx_send(struct device_state *dev, unsigned qi, const uint8_t *data, size_t len) {
     struct queue_state *q = &dev->q[qi];
     struct queue_view v;
+    crash_step = "rx_send";
     if (!queue_refresh(dev, qi, &v)) {
         return false;
     }
     __sync_synchronize();
     if (q->last_avail == v.avail->idx) {
+        if (net_debug_left && dev->kind == DEV_NET) {
+            fprintf(stderr, "[murus-service] net rx empty avail=%u last=%u\n",
+                    (unsigned)v.avail->idx, (unsigned)q->last_avail);
+        }
         return false;
     }
     uint16_t head = v.avail->ring[q->last_avail % q->qnum];
@@ -540,12 +693,12 @@ static bool rx_send(struct device_state *dev, unsigned qi, const uint8_t *data, 
         if (chunk > len - off) {
             chunk = len - off;
         }
-        void *p = peer_ptr(d->addr, d->len);
-        if (!p) {
+        crash_step = "rx_peer";
+        crash_phys = d->addr;
+        if (!peer_copy_to(d->addr, data + off, chunk)) {
             complete(dev, q, &v, head, 0);
             return false;
         }
-        memcpy(p, data + off, chunk);
         off += chunk;
     }
     if (off != len) {
@@ -553,6 +706,9 @@ static bool rx_send(struct device_state *dev, unsigned qi, const uint8_t *data, 
         return false;
     }
     complete(dev, q, &v, head, (uint32_t)len);
+    if (net_debug_left && dev->kind == DEV_NET) {
+        fprintf(stderr, "[murus-service] net rx sent len=%zu qnum=%u\n", len, (unsigned)q->qnum);
+    }
     return true;
 }
 
@@ -560,17 +716,20 @@ static bool rx_send(struct device_state *dev, unsigned qi, const uint8_t *data, 
 
 static void process_blk(struct device_state *dev, struct queue_state *q,
                         struct queue_view *v, uint16_t head) {
+    crash_step = "blk_request";
     uint16_t chain[MAX_CHAIN];
     size_t n = desc_chain(v->desc, q->qnum, head, chain, MAX_CHAIN);
     if (n < 2) {
         return;
     }
     struct blk_req_hdr hdr;
-    void *hp = peer_ptr(v->desc[chain[0]].addr, sizeof hdr);
-    if (!hp || v->desc[chain[0]].len < sizeof hdr) {
+    if (v->desc[chain[0]].len < sizeof hdr) {
         return;
     }
-    memcpy(&hdr, hp, sizeof hdr);
+    crash_phys = v->desc[chain[0]].addr;
+    if (!peer_copy_from(&hdr, v->desc[chain[0]].addr, sizeof hdr)) {
+        return;
+    }
     uint32_t status = 0;
     uint32_t used_len = 0;
     uint64_t sector = hdr.sector;
@@ -587,24 +746,19 @@ static void process_blk(struct device_state *dev, struct queue_state *q,
                 status = 1;
                 break;
             }
-            void *gp = peer_ptr(d->addr, d->len);
-            if (!gp) {
-                status = 1;
-                break;
-            }
             if (hdr.type == VIRTIO_BLK_T_IN) {
-                if (!(d->flags & VIRTQ_DESC_F_WRITE)) {
+                if (!(d->flags & VIRTQ_DESC_F_WRITE) ||
+                    !peer_copy_to(d->addr, ramdisk + byte_off, d->len)) {
                     status = 1;
                     break;
                 }
-                memcpy(gp, ramdisk + byte_off, d->len);
                 used_len += d->len;
             } else {
-                if (d->flags & VIRTQ_DESC_F_WRITE) {
+                if ((d->flags & VIRTQ_DESC_F_WRITE) ||
+                    !peer_copy_from(ramdisk + byte_off, d->addr, d->len)) {
                     status = 1;
                     break;
                 }
-                memcpy(ramdisk + byte_off, gp, d->len);
             }
             off += d->len;
         }
@@ -615,12 +769,10 @@ static void process_blk(struct device_state *dev, struct queue_state *q,
     }
 
     struct vring_desc *sd = &v->desc[chain[n - 1]];
-    void *sp = peer_ptr(sd->addr, sd->len < 1 ? 1 : sd->len);
-    if (!sp || sd->len < 1) {
+    uint8_t status_byte = (uint8_t)status;
+    if (sd->len < 1 || !peer_copy_to(sd->addr, &status_byte, 1)) {
         return;
     }
-    *(uint8_t *)sp = (uint8_t)status;
-    __sync_synchronize();
     complete(dev, q, v, head, used_len + 1);
 }
 
@@ -740,18 +892,29 @@ static bool net_reply_icmp(struct device_state *dev, const struct eth_hdr *eth, 
 
 static void process_net_tx(struct device_state *dev, struct queue_state *q,
                            struct queue_view *v, uint16_t head) {
+    bool dbg = net_debug_left != 0;
     uint16_t chain[MAX_CHAIN];
     size_t n = desc_chain(v->desc, q->qnum, head, chain, MAX_CHAIN);
     if (n == 0) {
         return;
     }
+    if (dbg) {
+        fprintf(stderr, "[murus-service] net tx head=%u descs=%zu\n",
+                (unsigned)head, n);
+    }
     size_t total = 0;
+    crash_step = "net_tx";
     if (gather_chain(v, chain, n, gather_buf, sizeof gather_buf, &total) &&
         total >= VIRTIO_NET_HDR_LEN + sizeof(struct eth_hdr)) {
         const struct eth_hdr *eth =
             (const struct eth_hdr *)(gather_buf + VIRTIO_NET_HDR_LEN);
         size_t frame_len = total - VIRTIO_NET_HDR_LEN;
         uint16_t type = ntohs(eth->type);
+        if (dbg) {
+            fprintf(stderr, "[murus-service] net tx total=%zu eth=0x%04x\n",
+                    total, (unsigned)type);
+        }
+        crash_step = "net_reply";
         if (type == 0x0806) {
             (void)net_reply_arp(dev, eth, frame_len);
         } else if (type == 0x0800) {
@@ -759,10 +922,17 @@ static void process_net_tx(struct device_state *dev, struct queue_state *q,
         }
     }
     complete(dev, q, v, head, 0);
+    if (dbg) {
+        fprintf(stderr, "[murus-service] net tx done head=%u\n", (unsigned)head);
+        if (net_debug_left) {
+            net_debug_left--;
+        }
+    }
 }
 
 static bool poll_net(struct device_state *dev) {
     struct queue_view rx_v;
+    crash_step = "poll_net";
     struct queue_view tx_v;
     struct queue_state *tx_q = &dev->q[1];
     /* Keep the receive queue initialized/tracked even before the first reply. */
@@ -814,11 +984,17 @@ static void process_vsock_tx(struct device_state *dev, struct queue_state *q,
         return;
     }
     size_t total = 0;
+    crash_step = "vsock_tx";
     if (gather_chain(v, chain, n, gather_buf, sizeof gather_buf, &total) &&
         total >= sizeof(struct virtio_vsock_hdr)) {
         const struct virtio_vsock_hdr *h =
             (const struct virtio_vsock_hdr *)gather_buf;
         uint32_t payload_len = h->len;
+        if (vsock_debug_left && h->type == VIRTIO_VSOCK_TYPE_STREAM) {
+            fprintf(stderr, "[murus-service] vsock tx head=%u op=%u len=%u\n",
+                    (unsigned)head, (unsigned)h->op, (unsigned)payload_len);
+            vsock_debug_left--;
+        }
         if (payload_len <= total - sizeof *h && h->type == VIRTIO_VSOCK_TYPE_STREAM &&
             h->dst_cid == VSOCK_CID_HOST && h->dst_port == VSOCK_PORT_ECHO) {
             const uint8_t *payload = gather_buf + sizeof *h;
@@ -846,6 +1022,7 @@ static void process_vsock_tx(struct device_state *dev, struct queue_state *q,
 
 static bool poll_vsock(struct device_state *dev) {
     struct queue_view event_v;
+    crash_step = "poll_vsock";
     struct queue_view tx_v;
     struct queue_state *tx_q = &dev->q[1];
     /*
@@ -871,6 +1048,7 @@ static bool poll_vsock(struct device_state *dev) {
 }
 
 int main(void) {
+    install_crash_handlers();
     setvbuf(stderr, NULL, _IONBF, 0);
     fprintf(stderr, "[murus-service] starting\n");
     parse_cmdline();
@@ -878,16 +1056,19 @@ int main(void) {
     load_ramdisk();
     for (;;) {
         bool did = false;
+        crash_step = "poll_blk";
         if (devices[DEV_BLK].regs) {
             did |= poll_blk(&devices[DEV_BLK]);
         }
         if (devices[DEV_NET].regs) {
             did |= poll_net(&devices[DEV_NET]);
         }
+        crash_step = "poll_vsock";
         if (devices[DEV_VSOCK].regs) {
             did |= poll_vsock(&devices[DEV_VSOCK]);
         }
         if (!did) {
+            crash_step = "idle";
             usleep(200);
         }
     }
