@@ -4,20 +4,36 @@
  * Murus M3 service VM backend.
  *
  * The service VM is a Linux guest. This daemon maps the virtio-mmio register
- * page (read-only in stage 2, so guest writes trap to EL2) and the peer ADAS
- * VM's RAM (mapped read-write by the hypervisor) through /dev/mem. It serves
- * virtio-blk requests from an in-memory 64 MiB RAM disk loaded from
- * /rootfs.ext2. Device feature negotiation and queue setup are handled by the
- * guest driver directly on the backing register page; this process only
- * consumes the virtqueue and completes requests.
+ * pages (writes are trapped by stage 2 and applied to the owning ADAS guest)
+ * and the peer ADAS VM's RAM through /dev/mem. It serves three devices:
  *
- * The register page's InterruptStatus write is applied by EL2 and forwarded
- * to the owning VM as its configured IRQ, across vCPUs.
+ *   blk   (device ID 2,  reg 0x0b000000): virtio-blk from a 64 MiB RAM disk
+ *   net   (device ID 1,  reg 0x0b001000): internal 10.0.2.2 ARP/ICMP peer
+ *   vsock (device ID 19, reg 0x0b002000): host CID 2, echo server on port 1234
+ *
+ * Device feature negotiation and queue setup are handled by the ADAS guest
+ * driver directly on its read-only view of the register page. The service
+ * backend reads the queue shadows at 0x200 + q*0x40, consumes the standard
+ * split virtqueues in peer RAM and signals the owner through InterruptStatus
+ * (offset 0x060, write 1). This process never needs the queue-selector window.
+ *
+ * Queues (q0, q1, q2):
+ *   blk   q0 request
+ *   net   q0 receive, q1 transmit
+ *   vsock q0 receive, q1 transmit, q2 event
+ *
+ * The vsock event queue is tracked/validated but receives no completions:
+ * this backend has no transport-reset events to report, so the guest's posted
+ * event buffers stay armed. (Linux's driver only treats an event as valid when
+ * the used length is exactly 4; fabricating a length-0 completion would make
+ * the guest drop it and immediately refill.)
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,25 +47,51 @@
 #define RAMDISK_SIZE (64u * 1024u * 1024u)
 #define SECTOR_SIZE 512u
 
-#define REG_QUEUE_SEL       0x030u
-#define REG_QUEUE_NUM       0x038u
-#define REG_QUEUE_READY     0x044u
 #define REG_INTERRUPT_STATUS 0x060u
-#define REG_STATUS          0x070u
-#define REG_QUEUE_DESC_LOW  0x080u
-#define REG_QUEUE_DESC_HIGH 0x084u
-#define REG_QUEUE_DRIVER_LOW 0x090u
-#define REG_QUEUE_DRIVER_HIGH 0x094u
-#define REG_QUEUE_DEVICE_LOW 0x0A0u
-#define REG_QUEUE_DEVICE_HIGH 0x0A4u
+#define REG_QUEUE_SHADOW_BASE 0x200u
+#define REG_QUEUE_SHADOW_STRIDE 0x40u
+#define SHADOW_QUEUE_NUM 0x00u
+#define SHADOW_QUEUE_READY 0x04u
+#define SHADOW_QUEUE_DESC_LOW 0x08u
+#define SHADOW_QUEUE_DESC_HIGH 0x0cu
+#define SHADOW_QUEUE_AVAIL_LOW 0x10u
+#define SHADOW_QUEUE_AVAIL_HIGH 0x14u
+#define SHADOW_QUEUE_USED_LOW 0x18u
+#define SHADOW_QUEUE_USED_HIGH 0x1cu
 
-#define VIRTQ_DESC_F_NEXT  1u
+#define VIRTQ_DESC_F_NEXT 1u
 #define VIRTQ_DESC_F_WRITE 2u
 
-#define VIRTIO_BLK_T_IN    0u
-#define VIRTIO_BLK_T_OUT   1u
+#define VIRTIO_BLK_T_IN 0u
+#define VIRTIO_BLK_T_OUT 1u
 #define VIRTIO_BLK_T_FLUSH 4u
 #define VIRTIO_BLK_T_GET_ID 8u
+
+#define VIRTIO_NET_HDR_LEN 12u
+#define HOST_MAC_0 0x52u
+#define HOST_MAC_1 0x54u
+#define HOST_MAC_2 0x00u
+#define HOST_MAC_3 0x12u
+#define HOST_MAC_4 0x34u
+#define HOST_MAC_5 0x56u
+
+#define VSOCK_CID_HOST 2ull
+#define VSOCK_PORT_ECHO 1234u
+#define VSOCK_BUF_ALLOC (64u * 1024u)
+#define VIRTIO_VSOCK_TYPE_STREAM 1u
+#define VIRTIO_VSOCK_OP_INVALID 0u
+#define VIRTIO_VSOCK_OP_REQUEST 1u
+#define VIRTIO_VSOCK_OP_RESPONSE 2u
+#define VIRTIO_VSOCK_OP_RST 3u
+#define VIRTIO_VSOCK_OP_SHUTDOWN 4u
+#define VIRTIO_VSOCK_OP_RW 5u
+#define VIRTIO_VSOCK_OP_CREDIT_UPDATE 6u
+#define VIRTIO_VSOCK_OP_CREDIT_REQUEST 7u
+
+#define MAX_QUEUES 3u
+#define MAX_CHAIN 64u
+#define GATHER_SIZE (64u * 1024u)
+#define VIRTIO_QUEUE_MAX 256u
 
 struct vring_desc {
     uint64_t addr;
@@ -81,27 +123,132 @@ struct blk_req_hdr {
     uint64_t sector;
 } __attribute__((packed));
 
-static volatile uint8_t *regs;
+struct virtio_vsock_hdr {
+    uint64_t src_cid;
+    uint64_t dst_cid;
+    uint32_t src_port;
+    uint32_t dst_port;
+    uint32_t len;
+    uint16_t type;
+    uint16_t op;
+    uint32_t flags;
+    uint32_t buf_alloc;
+    uint32_t fwd_cnt;
+} __attribute__((packed));
+
+struct eth_hdr {
+    uint8_t dst[6];
+    uint8_t src[6];
+    uint16_t type;
+} __attribute__((packed));
+
+struct arp_hdr {
+    uint16_t htype;
+    uint16_t ptype;
+    uint8_t hlen;
+    uint8_t plen;
+    uint16_t oper;
+    uint8_t sha[6];
+    uint8_t spa[4];
+    uint8_t tha[6];
+    uint8_t tpa[4];
+} __attribute__((packed));
+
+struct ip_hdr {
+    uint8_t ihl_version;
+    uint8_t tos;
+    uint16_t tot_len;
+    uint16_t id;
+    uint16_t frag_off;
+    uint8_t ttl;
+    uint8_t protocol;
+    uint16_t check;
+    uint32_t saddr;
+    uint32_t daddr;
+} __attribute__((packed));
+
+struct icmp_hdr {
+    uint8_t type;
+    uint8_t code;
+    uint16_t check;
+    uint32_t rest;
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct vring_desc) == 16, "vring_desc size");
+_Static_assert(sizeof(struct vring_used_elem) == 8, "vring_used_elem size");
+_Static_assert(sizeof(struct virtio_vsock_hdr) == 44, "virtio_vsock_hdr size");
+_Static_assert(sizeof(struct eth_hdr) == 14, "eth_hdr size");
+_Static_assert(sizeof(struct arp_hdr) == 28, "arp_hdr size");
+_Static_assert(sizeof(struct icmp_hdr) == 8, "icmp_hdr size");
+
+enum device_kind {
+    DEV_BLK = 0,
+    DEV_NET = 1,
+    DEV_VSOCK = 2,
+    DEV_COUNT = 3,
+};
+
+struct queue_view {
+    struct vring_desc *desc;
+    struct vring_avail *avail;
+    struct vring_used *used;
+};
+
+struct queue_state {
+    int active;
+    uint16_t qnum;
+    uint64_t desc_pa;
+    uint64_t avail_pa;
+    uint64_t used_pa;
+    uint16_t last_avail;
+};
+
+struct device_state {
+    const char *name;
+    enum device_kind kind;
+    unsigned nqueues;
+    uint64_t reg_pa;
+    volatile uint8_t *regs;
+    struct queue_state q[MAX_QUEUES];
+};
+
+static struct device_state devices[DEV_COUNT] = {
+    {"blk", DEV_BLK, 1, 0x0b000000ull, NULL, {{0}}},
+    {"net", DEV_NET, 2, 0x0b001000ull, NULL, {{0}}},
+    {"vsock", DEV_VSOCK, 3, 0x0b002000ull, NULL, {{0}}},
+};
+
 static uint8_t *peer;
-static uint64_t peer_base;
-static uint64_t peer_size;
+static uint64_t peer_base = 0x51000000ull;
+static uint64_t peer_size = 0x10000000ull;
 static uint8_t *ramdisk;
-static uint64_t last_avail;
+static uint32_t host_fwd_cnt;
+static uint8_t gather_buf[GATHER_SIZE];
+static uint8_t reply_buf[GATHER_SIZE];
 
-static inline uint32_t rd32(uint32_t off) {
+static const uint8_t host_mac[6] = {
+    HOST_MAC_0, HOST_MAC_1, HOST_MAC_2, HOST_MAC_3, HOST_MAC_4, HOST_MAC_5,
+};
+static const uint8_t host_ip[4] = {10, 0, 2, 2};
+
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#error "murus-service assumes a little-endian host"
+#endif
+
+static inline uint32_t rd32_at(const volatile uint8_t *base, uint32_t off) {
     uint32_t v;
-    memcpy(&v, (const void *)(regs + off), sizeof v);
+    memcpy(&v, (const void *)(base + off), sizeof v);
     return v;
 }
 
-static inline uint64_t rd64(uint32_t off) {
+static inline uint64_t rd64_at(const volatile uint8_t *base, uint32_t off) {
     uint64_t v;
-    memcpy(&v, (const void *)(regs + off), sizeof v);
+    memcpy(&v, (const void *)(base + off), sizeof v);
     return v;
 }
 
-static inline void wr32(uint32_t off, uint32_t v) {
-    memcpy((void *)(regs + off), &v, sizeof v);
+static inline void wr32_at(volatile uint8_t *base, uint32_t off, uint32_t v) {
+    memcpy((void *)(base + off), &v, sizeof v);
     __sync_synchronize();
 }
 
@@ -133,48 +280,95 @@ static char *read_text(const char *path) {
 }
 
 static void parse_cmdline(void) {
-    uint64_t reg_base = 0x0b000000ull;
-    peer_base = 0x51000000ull;
-    peer_size = 0x10000000ull;
     char *cmdline = read_text("/proc/cmdline");
-    if (cmdline) {
-        char *save = NULL;
-        for (char *tok = strtok_r(cmdline, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
-            if (strncmp(tok, "murus.virtio=", 13) == 0) {
-                unsigned long long v = strtoull(tok + 13, NULL, 0);
-                if (v) reg_base = v;
-            } else if (strncmp(tok, "murus.peer_ram=", 15) == 0) {
-                unsigned long long b = 0, s = 0;
-                if (sscanf(tok + 15, "%llx:%llx", &b, &s) == 2 && b && s) {
-                    peer_base = b;
-                    peer_size = s;
-                }
+    if (!cmdline) {
+        return;
+    }
+    /*
+     * Murus emits one generic `murus.virtio=<base>` token per device in
+     * configuration order (blk, net, vsock), followed by the peer RAM range.
+     * Named `murus.virtio_blk/net/vsock=` tokens remain available for manual
+     * bring-up and take precedence over the generic list.
+     */
+    uint64_t generic[DEV_COUNT];
+    unsigned generic_count = 0;
+    bool named[DEV_COUNT] = {false, false, false};
+    char *save = NULL;
+    for (char *tok = strtok_r(cmdline, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
+        if (strncmp(tok, "murus.peer_ram=", 15) == 0) {
+            unsigned long long b = 0, s = 0;
+            if (sscanf(tok + 15, "%llx:%llx", &b, &s) == 2 && b && s) {
+                peer_base = b;
+                peer_size = s;
+            }
+        } else if (strncmp(tok, "murus.virtio=", 13) == 0) {
+            unsigned long long x = strtoull(tok + 13, NULL, 0);
+            if (x && generic_count < DEV_COUNT) {
+                generic[generic_count++] = x;
+            }
+        } else if (strncmp(tok, "murus.virtio_blk=", 17) == 0) {
+            unsigned long long x = strtoull(tok + 17, NULL, 0);
+            if (x) {
+                devices[DEV_BLK].reg_pa = x;
+                named[DEV_BLK] = true;
+            }
+        } else if (strncmp(tok, "murus.virtio_net=", 17) == 0) {
+            unsigned long long x = strtoull(tok + 17, NULL, 0);
+            if (x) {
+                devices[DEV_NET].reg_pa = x;
+                named[DEV_NET] = true;
+            }
+        } else if (strncmp(tok, "murus.virtio_vsock=", 19) == 0) {
+            unsigned long long x = strtoull(tok + 19, NULL, 0);
+            if (x) {
+                devices[DEV_VSOCK].reg_pa = x;
+                named[DEV_VSOCK] = true;
             }
         }
-        free(cmdline);
     }
+    /* Generic tokens fill the unnamed devices in blk, net, vsock order. */
+    unsigned gi = 0;
+    for (unsigned i = 0; i < DEV_COUNT; i++) {
+        if (!named[i] && gi < generic_count) {
+            devices[i].reg_pa = generic[gi++];
+        }
+    }
+    free(cmdline);
+}
+
+static void map_regions(void) {
     int fd = open("/dev/mem", O_RDWR | O_SYNC);
     if (fd < 0) {
         fprintf(stderr, "[murus-service] open /dev/mem: %s\n", strerror(errno));
         _exit(1);
     }
-    size_t reg_len = PAGE_SIZE;
-    void *r = mmap(NULL, reg_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)reg_base);
-    if (r == MAP_FAILED) {
-        fprintf(stderr, "[murus-service] mmap regs 0x%llx: %s\n", (unsigned long long)reg_base, strerror(errno));
-        _exit(1);
-    }
-    regs = r;
-    void *p = mmap(NULL, (size_t)peer_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)peer_base);
+    void *p = mmap(NULL, (size_t)peer_size, PROT_READ | PROT_WRITE,
+                   MAP_SHARED, fd, (off_t)peer_base);
     if (p == MAP_FAILED) {
-        fprintf(stderr, "[murus-service] mmap peer 0x%llx: %s\n", (unsigned long long)peer_base, strerror(errno));
+        fprintf(stderr, "[murus-service] mmap peer 0x%llx: %s\n",
+                (unsigned long long)peer_base, strerror(errno));
         _exit(1);
     }
     peer = p;
+    for (unsigned i = 0; i < DEV_COUNT; i++) {
+        void *r = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
+                       fd, (off_t)devices[i].reg_pa);
+        if (r == MAP_FAILED) {
+            fprintf(stderr, "[murus-service] mmap %s regs 0x%llx: %s\n",
+                    devices[i].name, (unsigned long long)devices[i].reg_pa,
+                    strerror(errno));
+            devices[i].regs = NULL;
+            continue;
+        }
+        devices[i].regs = r;
+    }
     close(fd);
-    fprintf(stderr, "[murus-service] regs=0x%llx peer=0x%llx:%llu\n",
-            (unsigned long long)reg_base, (unsigned long long)peer_base,
-            (unsigned long long)peer_size);
+    fprintf(stderr,
+            "[murus-service] regs blk=0x%llx net=0x%llx vsock=0x%llx peer=0x%llx:%llu\n",
+            (unsigned long long)devices[DEV_BLK].reg_pa,
+            (unsigned long long)devices[DEV_NET].reg_pa,
+            (unsigned long long)devices[DEV_VSOCK].reg_pa,
+            (unsigned long long)peer_base, (unsigned long long)peer_size);
 }
 
 static void load_ramdisk(void) {
@@ -207,39 +401,175 @@ static void load_ramdisk(void) {
     fprintf(stderr, "[murus-service] ramdisk loaded %zu bytes\n", off);
 }
 
-static uint64_t desc_chain(struct vring_desc *table, uint16_t qnum, uint16_t head,
-                           uint16_t *out, size_t max_out) {
+static bool queue_refresh(struct device_state *dev, unsigned qi, struct queue_view *v) {
+    struct queue_state *q = &dev->q[qi];
+    uint32_t ready;
+    if (!dev->regs) {
+        return false;
+    }
+    ready = rd32_at(dev->regs, REG_QUEUE_SHADOW_BASE + qi * REG_QUEUE_SHADOW_STRIDE +
+                               SHADOW_QUEUE_READY);
+    if (!(ready & 1u)) {
+        if (q->active) {
+            fprintf(stderr, "[murus-service] %s q%u reset\n", dev->name, qi);
+            q->active = 0;
+            q->last_avail = 0;
+        }
+        return false;
+    }
+    __sync_synchronize();
+    uint32_t off = REG_QUEUE_SHADOW_BASE + qi * REG_QUEUE_SHADOW_STRIDE;
+    uint32_t qnum32 = rd32_at(dev->regs, off + SHADOW_QUEUE_NUM);
+    uint64_t desc_pa = ((uint64_t)rd32_at(dev->regs, off + SHADOW_QUEUE_DESC_HIGH) << 32) |
+                       rd32_at(dev->regs, off + SHADOW_QUEUE_DESC_LOW);
+    uint64_t avail_pa = ((uint64_t)rd32_at(dev->regs, off + SHADOW_QUEUE_AVAIL_HIGH) << 32) |
+                        rd32_at(dev->regs, off + SHADOW_QUEUE_AVAIL_LOW);
+    uint64_t used_pa = ((uint64_t)rd32_at(dev->regs, off + SHADOW_QUEUE_USED_HIGH) << 32) |
+                       rd32_at(dev->regs, off + SHADOW_QUEUE_USED_LOW);
+    uint16_t qnum = (uint16_t)(qnum32 & 0xffffu);
+    if (qnum == 0 || qnum > VIRTIO_QUEUE_MAX || !desc_pa || !avail_pa || !used_pa) {
+        return false;
+    }
+    if (!q->active || q->qnum != qnum || q->desc_pa != desc_pa ||
+        q->avail_pa != avail_pa || q->used_pa != used_pa) {
+        if (q->active) {
+            fprintf(stderr, "[murus-service] %s q%u reconfigured\n", dev->name, qi);
+        }
+        q->active = 0;
+        q->last_avail = 0;
+    }
+    struct vring_desc *desc = peer_ptr(desc_pa, (uint64_t)qnum * sizeof *desc);
+    struct vring_avail *avail = peer_ptr(avail_pa, sizeof *avail + (uint64_t)qnum * 2);
+    struct vring_used *used = peer_ptr(used_pa, sizeof *used + (uint64_t)qnum * 8);
+    if (!desc || !avail || !used) {
+        return false;
+    }
+    if (!q->active) {
+        q->active = 1;
+        q->qnum = qnum;
+        q->desc_pa = desc_pa;
+        q->avail_pa = avail_pa;
+        q->used_pa = used_pa;
+        q->last_avail = 0;
+        fprintf(stderr,
+                "[murus-service] %s q%u ready num=%u desc=0x%llx avail=0x%llx used=0x%llx\n",
+                dev->name, qi, qnum, (unsigned long long)desc_pa,
+                (unsigned long long)avail_pa, (unsigned long long)used_pa);
+    }
+    v->desc = desc;
+    v->avail = avail;
+    v->used = used;
+    return true;
+}
+
+static size_t desc_chain(const struct vring_desc *table, uint16_t qnum, uint16_t head,
+                         uint16_t *out, size_t max_out) {
     size_t n = 0;
     uint16_t id = head;
-    while (n < max_out) {
-        if (id >= qnum) return 0;
+    for (;;) {
+        if (id >= qnum || n >= max_out) {
+            return 0;
+        }
         out[n++] = id;
-        if (!(table[id].flags & VIRTQ_DESC_F_NEXT)) break;
+        if (!(table[id].flags & VIRTQ_DESC_F_NEXT)) {
+            return n;
+        }
         id = table[id].next;
     }
-    return n;
 }
 
-static void complete(struct vring_used *used, uint16_t head, uint32_t len,
-                     uint16_t qnum) {
+static void complete(struct device_state *dev, struct queue_state *q,
+                     struct queue_view *v, uint16_t head, uint32_t len) {
     __sync_synchronize();
-    uint16_t idx = used->idx;
-    used->ring[idx % qnum].id = head;
-    used->ring[idx % qnum].len = len;
+    uint16_t idx = v->used->idx;
+    v->used->ring[idx % q->qnum].id = head;
+    v->used->ring[idx % q->qnum].len = len;
     __sync_synchronize();
-    used->idx = (uint16_t)(idx + 1);
+    v->used->idx = (uint16_t)(idx + 1);
     __sync_synchronize();
-    wr32(REG_INTERRUPT_STATUS, rd32(REG_INTERRUPT_STATUS) | 1u);
+    wr32_at(dev->regs, REG_INTERRUPT_STATUS, 1u);
 }
 
-static void process_request(struct vring_desc *desc, struct vring_used *used,
-                            uint16_t qnum, uint16_t head) {
-    uint16_t chain[32];
-    uint64_t n = desc_chain(desc, qnum, head, chain, 32);
-    if (n < 2) return;
+static bool gather_chain(struct queue_view *v, const uint16_t *chain,
+                         size_t n, uint8_t *out, size_t cap, size_t *total_out) {
+    size_t off = 0;
+    for (size_t i = 0; i < n; i++) {
+        struct vring_desc *d = &v->desc[chain[i]];
+        if (d->len == 0) {
+            continue;
+        }
+        if (d->len > cap - off) {
+            return false;
+        }
+        void *p = peer_ptr(d->addr, d->len);
+        if (!p) {
+            return false;
+        }
+        memcpy(out + off, p, d->len);
+        off += d->len;
+    }
+    *total_out = off;
+    return true;
+}
+
+static bool rx_send(struct device_state *dev, unsigned qi, const uint8_t *data, size_t len) {
+    struct queue_state *q = &dev->q[qi];
+    struct queue_view v;
+    if (!queue_refresh(dev, qi, &v)) {
+        return false;
+    }
+    __sync_synchronize();
+    if (q->last_avail == v.avail->idx) {
+        return false;
+    }
+    uint16_t head = v.avail->ring[q->last_avail % q->qnum];
+    q->last_avail++;
+    uint16_t chain[MAX_CHAIN];
+    size_t n = desc_chain(v.desc, q->qnum, head, chain, MAX_CHAIN);
+    if (n == 0) {
+        return false;
+    }
+    size_t off = 0;
+    for (size_t i = 0; i < n && off < len; i++) {
+        struct vring_desc *d = &v.desc[chain[i]];
+        if (!(d->flags & VIRTQ_DESC_F_WRITE) || d->len == 0) {
+            complete(dev, q, &v, head, 0);
+            return false;
+        }
+        size_t chunk = d->len;
+        if (chunk > len - off) {
+            chunk = len - off;
+        }
+        void *p = peer_ptr(d->addr, d->len);
+        if (!p) {
+            complete(dev, q, &v, head, 0);
+            return false;
+        }
+        memcpy(p, data + off, chunk);
+        off += chunk;
+    }
+    if (off != len) {
+        complete(dev, q, &v, head, 0);
+        return false;
+    }
+    complete(dev, q, &v, head, (uint32_t)len);
+    return true;
+}
+
+/* ---- virtio-blk ------------------------------------------------------- */
+
+static void process_blk(struct device_state *dev, struct queue_state *q,
+                        struct queue_view *v, uint16_t head) {
+    uint16_t chain[MAX_CHAIN];
+    size_t n = desc_chain(v->desc, q->qnum, head, chain, MAX_CHAIN);
+    if (n < 2) {
+        return;
+    }
     struct blk_req_hdr hdr;
-    void *hp = peer_ptr(desc[chain[0]].addr, sizeof hdr);
-    if (!hp || desc[chain[0]].len < sizeof hdr) return;
+    void *hp = peer_ptr(v->desc[chain[0]].addr, sizeof hdr);
+    if (!hp || v->desc[chain[0]].len < sizeof hdr) {
+        return;
+    }
     memcpy(&hdr, hp, sizeof hdr);
     uint32_t status = 0;
     uint32_t used_len = 0;
@@ -247,9 +577,11 @@ static void process_request(struct vring_desc *desc, struct vring_used *used,
     uint64_t off = 0;
 
     if (hdr.type == VIRTIO_BLK_T_IN || hdr.type == VIRTIO_BLK_T_OUT) {
-        for (uint64_t i = 1; i + 1 < n; i++) {
-            struct vring_desc *d = &desc[chain[i]];
-            if (d->len == 0) continue;
+        for (size_t i = 1; i + 1 < n; i++) {
+            struct vring_desc *d = &v->desc[chain[i]];
+            if (d->len == 0) {
+                continue;
+            }
             uint64_t byte_off = sector * SECTOR_SIZE + off;
             if (byte_off > RAMDISK_SIZE || d->len > RAMDISK_SIZE - byte_off) {
                 status = 1;
@@ -282,68 +614,282 @@ static void process_request(struct vring_desc *desc, struct vring_used *used,
         status = 2;
     }
 
-    struct vring_desc *sd = &desc[chain[n - 1]];
+    struct vring_desc *sd = &v->desc[chain[n - 1]];
     void *sp = peer_ptr(sd->addr, sd->len < 1 ? 1 : sd->len);
-    if (!sp || sd->len < 1) return;
+    if (!sp || sd->len < 1) {
+        return;
+    }
     *(uint8_t *)sp = (uint8_t)status;
     __sync_synchronize();
-    complete(used, head, used_len + 1, qnum);
+    complete(dev, q, v, head, used_len + 1);
 }
 
-static void serve(void) {
-    uint16_t qnum = 0;
-    uint64_t desc_pa = 0, avail_pa = 0, used_pa = 0;
-    int have_queue = 0;
-    for (;;) {
-        if ((regs[REG_STATUS] & 1u) == 0 || (regs[REG_QUEUE_READY] & 1u) == 0) {
-            if (have_queue) {
-                fprintf(stderr, "[murus-service] queue reset\n");
-            }
-            last_avail = 0;
-            have_queue = 0;
-            usleep(1000);
-            continue;
-        }
-        if (!have_queue) {
-            qnum = (uint16_t)(rd32(REG_QUEUE_NUM) & 0xffffu);
-            desc_pa = rd64(REG_QUEUE_DESC_LOW);
-            avail_pa = rd64(REG_QUEUE_DRIVER_LOW);
-            used_pa = rd64(REG_QUEUE_DEVICE_LOW);
-            if (qnum == 0 || qnum > 1024 || !desc_pa || !avail_pa || !used_pa) {
-                usleep(1000);
-                continue;
-            }
-            have_queue = 1;
-            last_avail = 0;
-            fprintf(stderr, "[murus-service] queue ready num=%u desc=0x%llx avail=0x%llx used=0x%llx\n",
-                    qnum, (unsigned long long)desc_pa,
-                    (unsigned long long)avail_pa, (unsigned long long)used_pa);
-        }
-        struct vring_desc *desc = peer_ptr(desc_pa, (uint64_t)qnum * sizeof *desc);
-        struct vring_avail *avail = peer_ptr(avail_pa, sizeof *avail + (uint64_t)qnum * 2);
-        struct vring_used *used = peer_ptr(used_pa, sizeof *used + (uint64_t)qnum * 8);
-        if (!desc || !avail || !used) {
-            usleep(1000);
-            continue;
-        }
-        uint16_t avail_idx = avail->idx;
-        if (avail_idx == last_avail) {
-            usleep(200);
-            continue;
-        }
-        while (last_avail != avail_idx) {
-            uint16_t head = avail->ring[last_avail % qnum];
-            last_avail++;
-            process_request(desc, used, qnum, head);
+static bool poll_blk(struct device_state *dev) {
+    struct queue_view v;
+    struct queue_state *q = &dev->q[0];
+    if (!queue_refresh(dev, 0, &v)) {
+        return false;
+    }
+    __sync_synchronize();
+    uint16_t avail_idx = v.avail->idx;
+    bool did = false;
+    while (q->last_avail != avail_idx) {
+        uint16_t head = v.avail->ring[q->last_avail % q->qnum];
+        q->last_avail++;
+        process_blk(dev, q, &v, head);
+        did = true;
+    }
+    return did;
+}
+
+/* ---- virtio-net ------------------------------------------------------- */
+
+static uint16_t csum_be(const uint8_t *p, size_t len) {
+    uint32_t sum = 0;
+    while (len > 1) {
+        sum += ((uint16_t)p[0] << 8) | p[1];
+        p += 2;
+        len -= 2;
+    }
+    if (len) {
+        sum += (uint16_t)p[0] << 8;
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xffffu) + (sum >> 16);
+    }
+    return (uint16_t)~sum;
+}
+
+static bool net_reply_arp(struct device_state *dev, const struct eth_hdr *eth, size_t frame_len) {
+    if (frame_len < sizeof *eth + sizeof(struct arp_hdr)) {
+        return false;
+    }
+    const struct arp_hdr *arp = (const struct arp_hdr *)(eth + 1);
+    if (ntohs(arp->htype) != 1 || ntohs(arp->ptype) != 0x0800 ||
+        arp->hlen != 6 || arp->plen != 4 || ntohs(arp->oper) != 1 ||
+        memcmp(arp->tpa, host_ip, 4) != 0) {
+        return false;
+    }
+    memset(reply_buf, 0, VIRTIO_NET_HDR_LEN);
+    struct eth_hdr *out_eth = (struct eth_hdr *)(reply_buf + VIRTIO_NET_HDR_LEN);
+    memcpy(out_eth->dst, arp->sha, 6);
+    memcpy(out_eth->src, host_mac, 6);
+    out_eth->type = htons(0x0806);
+    struct arp_hdr *out = (struct arp_hdr *)(out_eth + 1);
+    out->htype = htons(1);
+    out->ptype = htons(0x0800);
+    out->hlen = 6;
+    out->plen = 4;
+    out->oper = htons(2);
+    memcpy(out->sha, host_mac, 6);
+    memcpy(out->spa, host_ip, 4);
+    memcpy(out->tha, arp->sha, 6);
+    memcpy(out->tpa, arp->spa, 4);
+    return rx_send(dev, 0, reply_buf,
+                   VIRTIO_NET_HDR_LEN + sizeof *out_eth + sizeof *out);
+}
+
+static bool net_reply_icmp(struct device_state *dev, const struct eth_hdr *eth, size_t frame_len) {
+    if (frame_len < sizeof *eth + sizeof(struct ip_hdr)) {
+        return false;
+    }
+    const struct ip_hdr *ip = (const struct ip_hdr *)(eth + 1);
+    if ((ip->ihl_version >> 4) != 4) {
+        return false;
+    }
+    size_t ihl = (size_t)(ip->ihl_version & 0x0fu) * 4;
+    if (ihl < sizeof *ip) {
+        return false;
+    }
+    size_t ip_len = ntohs(ip->tot_len);
+    if (ip_len < ihl + sizeof(struct icmp_hdr) ||
+        sizeof *eth + ip_len > frame_len) {
+        return false;
+    }
+    if (ip->protocol != 1 || memcmp(&ip->daddr, host_ip, 4) != 0 ||
+        (ntohs(ip->frag_off) & 0x1fffu) != 0) {
+        return false;
+    }
+    const struct icmp_hdr *icmp = (const struct icmp_hdr *)((const uint8_t *)ip + ihl);
+    if (icmp->type != 8 || icmp->code != 0) {
+        return false;
+    }
+    if (VIRTIO_NET_HDR_LEN + sizeof *eth + ip_len > GATHER_SIZE) {
+        return false;
+    }
+    memset(reply_buf, 0, VIRTIO_NET_HDR_LEN);
+    struct eth_hdr *out_eth = (struct eth_hdr *)(reply_buf + VIRTIO_NET_HDR_LEN);
+    memcpy(out_eth->dst, eth->src, 6);
+    memcpy(out_eth->src, host_mac, 6);
+    out_eth->type = htons(0x0800);
+    uint8_t *out_ip = (uint8_t *)(out_eth + 1);
+    memcpy(out_ip, ip, ip_len);
+    struct ip_hdr *out = (struct ip_hdr *)out_ip;
+    uint32_t tmp = out->saddr;
+    out->saddr = out->daddr;
+    out->daddr = tmp;
+    out->check = 0;
+    out->check = htons(csum_be(out_ip, ihl));
+    struct icmp_hdr *out_icmp = (struct icmp_hdr *)(out_ip + ihl);
+    out_icmp->type = 0;
+    out_icmp->code = 0;
+    out_icmp->check = 0;
+    out_icmp->check = htons(csum_be((const uint8_t *)out_icmp, ip_len - ihl));
+    return rx_send(dev, 0, reply_buf, VIRTIO_NET_HDR_LEN + sizeof *out_eth + ip_len);
+}
+
+static void process_net_tx(struct device_state *dev, struct queue_state *q,
+                           struct queue_view *v, uint16_t head) {
+    uint16_t chain[MAX_CHAIN];
+    size_t n = desc_chain(v->desc, q->qnum, head, chain, MAX_CHAIN);
+    if (n == 0) {
+        return;
+    }
+    size_t total = 0;
+    if (gather_chain(v, chain, n, gather_buf, sizeof gather_buf, &total) &&
+        total >= VIRTIO_NET_HDR_LEN + sizeof(struct eth_hdr)) {
+        const struct eth_hdr *eth =
+            (const struct eth_hdr *)(gather_buf + VIRTIO_NET_HDR_LEN);
+        size_t frame_len = total - VIRTIO_NET_HDR_LEN;
+        uint16_t type = ntohs(eth->type);
+        if (type == 0x0806) {
+            (void)net_reply_arp(dev, eth, frame_len);
+        } else if (type == 0x0800) {
+            (void)net_reply_icmp(dev, eth, frame_len);
         }
     }
+    complete(dev, q, v, head, 0);
+}
+
+static bool poll_net(struct device_state *dev) {
+    struct queue_view rx_v;
+    struct queue_view tx_v;
+    struct queue_state *tx_q = &dev->q[1];
+    /* Keep the receive queue initialized/tracked even before the first reply. */
+    (void)queue_refresh(dev, 0, &rx_v);
+    if (!queue_refresh(dev, 1, &tx_v)) {
+        return false;
+    }
+    __sync_synchronize();
+    uint16_t avail_idx = tx_v.avail->idx;
+    bool did = false;
+    while (tx_q->last_avail != avail_idx) {
+        uint16_t head = tx_v.avail->ring[tx_q->last_avail % tx_q->qnum];
+        tx_q->last_avail++;
+        process_net_tx(dev, tx_q, &tx_v, head);
+        did = true;
+    }
+    return did;
+}
+
+/* ---- virtio-vsock ----------------------------------------------------- */
+
+static bool vsock_send(struct device_state *dev, const struct virtio_vsock_hdr *req,
+                       uint16_t op, const uint8_t *payload, uint32_t payload_len) {
+    if ((size_t)payload_len > sizeof reply_buf - sizeof(struct virtio_vsock_hdr)) {
+        return false;
+    }
+    struct virtio_vsock_hdr *h = (struct virtio_vsock_hdr *)reply_buf;
+    h->src_cid = VSOCK_CID_HOST;
+    h->dst_cid = req->src_cid;
+    h->src_port = VSOCK_PORT_ECHO;
+    h->dst_port = req->src_port;
+    h->len = payload_len;
+    h->type = req->type;
+    h->op = op;
+    h->flags = 0;
+    h->buf_alloc = VSOCK_BUF_ALLOC;
+    h->fwd_cnt = host_fwd_cnt;
+    if (payload_len) {
+        memcpy(reply_buf + sizeof(struct virtio_vsock_hdr), payload, payload_len);
+    }
+    return rx_send(dev, 0, reply_buf, sizeof(struct virtio_vsock_hdr) + payload_len);
+}
+
+static void process_vsock_tx(struct device_state *dev, struct queue_state *q,
+                             struct queue_view *v, uint16_t head) {
+    uint16_t chain[MAX_CHAIN];
+    size_t n = desc_chain(v->desc, q->qnum, head, chain, MAX_CHAIN);
+    if (n == 0) {
+        return;
+    }
+    size_t total = 0;
+    if (gather_chain(v, chain, n, gather_buf, sizeof gather_buf, &total) &&
+        total >= sizeof(struct virtio_vsock_hdr)) {
+        const struct virtio_vsock_hdr *h =
+            (const struct virtio_vsock_hdr *)gather_buf;
+        uint32_t payload_len = h->len;
+        if (payload_len <= total - sizeof *h && h->type == VIRTIO_VSOCK_TYPE_STREAM &&
+            h->dst_cid == VSOCK_CID_HOST && h->dst_port == VSOCK_PORT_ECHO) {
+            const uint8_t *payload = gather_buf + sizeof *h;
+            switch (h->op) {
+                case VIRTIO_VSOCK_OP_REQUEST:
+                    (void)vsock_send(dev, h, VIRTIO_VSOCK_OP_RESPONSE, NULL, 0);
+                    break;
+                case VIRTIO_VSOCK_OP_RW:
+                    host_fwd_cnt += payload_len;
+                    (void)vsock_send(dev, h, VIRTIO_VSOCK_OP_RW, payload, payload_len);
+                    break;
+                case VIRTIO_VSOCK_OP_CREDIT_REQUEST:
+                    (void)vsock_send(dev, h, VIRTIO_VSOCK_OP_CREDIT_UPDATE, NULL, 0);
+                    break;
+                case VIRTIO_VSOCK_OP_SHUTDOWN:
+                    (void)vsock_send(dev, h, VIRTIO_VSOCK_OP_RST, NULL, 0);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    complete(dev, q, v, head, 0);
+}
+
+static bool poll_vsock(struct device_state *dev) {
+    struct queue_view event_v;
+    struct queue_view tx_v;
+    struct queue_state *tx_q = &dev->q[1];
+    /*
+     * Queue 2 is the guest-to-host event ring. It only carries device
+     * notifications; this backend has none to send, so the buffers remain
+     * posted. Refreshing it validates the shadow slot without consuming it.
+     */
+    (void)queue_refresh(dev, 2, &event_v);
+    (void)queue_refresh(dev, 0, &event_v);
+    if (!queue_refresh(dev, 1, &tx_v)) {
+        return false;
+    }
+    __sync_synchronize();
+    uint16_t avail_idx = tx_v.avail->idx;
+    bool did = false;
+    while (tx_q->last_avail != avail_idx) {
+        uint16_t head = tx_v.avail->ring[tx_q->last_avail % tx_q->qnum];
+        tx_q->last_avail++;
+        process_vsock_tx(dev, tx_q, &tx_v, head);
+        did = true;
+    }
+    return did;
 }
 
 int main(void) {
     setvbuf(stderr, NULL, _IONBF, 0);
     fprintf(stderr, "[murus-service] starting\n");
     parse_cmdline();
+    map_regions();
     load_ramdisk();
-    serve();
+    for (;;) {
+        bool did = false;
+        if (devices[DEV_BLK].regs) {
+            did |= poll_blk(&devices[DEV_BLK]);
+        }
+        if (devices[DEV_NET].regs) {
+            did |= poll_net(&devices[DEV_NET]);
+        }
+        if (devices[DEV_VSOCK].regs) {
+            did |= poll_vsock(&devices[DEV_VSOCK]);
+        }
+        if (!did) {
+            usleep(200);
+        }
+    }
     return 0;
 }

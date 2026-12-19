@@ -37,9 +37,16 @@ the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
 - `rootfs/init` — service-VM init. Mounts proc/sys/dev/tmpfs, prints
   `[service] linux booted`, execs `/usr/bin/murus-service` when present, and
   otherwise sleeps (PID 1 never exits; no systemd).
-- `daemon/murus-service.c` — M3 service-VM backend. Maps the virtio-mmio
-  register page and the peer ADAS RAM via `/dev/mem`, loads `/rootfs.ext2` into
-  a 64 MiB RAM disk, and completes virtio-blk requests. Licensed Apache-2.0.
+- `daemon/murus-service.c` — M3 service-VM backend. Maps the three virtio-mmio
+  register pages (`blk`, `net`, `vsock`) and the peer ADAS RAM via `/dev/mem`,
+  loads `/rootfs.ext2` into a 64 MiB RAM disk, and serves virtio-blk,
+  virtio-net (ARP and ICMP echo for internal peer `10.0.2.2`) and virtio-vsock
+  (CID 2 echo server on port 1234). Queue setup comes from the device queue
+  shadows at `0x200 + q*0x40`; completions interrupt the owner through
+  `InterruptStatus`. Murus passes one generic `murus.virtio=<base>` bootarg per
+  device in configuration order (`blk`, `net`, `vsock`); the daemon maps them
+  in that order and also accepts named `murus.virtio_blk/net/vsock=` tokens,
+  which take precedence. Licensed Apache-2.0.
 - `rootfs/usr/bin/README.md` — explains that `/usr/bin/murus-service` is the
   backend path. The compiled daemon is supplied as `tarball/m3/murus-service`
   and overlaid into both the rootfs and the initramfs by the `guests` build;
@@ -47,6 +54,8 @@ the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
 - `scripts/build-busybox.sh` — verifies/downloads the BusyBox tarball, installs
   the tracked config, builds static aarch64 BusyBox and writes
   `tarball/m3/busybox` in the workspace.
+- `scripts/build-service.sh` — compiles the static backend daemon to
+  `tarball/m3/murus-service`.
 
 ## Build
 
@@ -56,23 +65,17 @@ described in `guests/README.md`.
 ```sh
 export PATH="$HOME/.local/aarch64-unknown-linux-gnu/bin:$HOME/.local/bin:$PATH"
 service-vm/scripts/build-busybox.sh
+service-vm/scripts/build-service.sh
 ```
 
 Environment overrides: `BUSYBOX_SRC`, `BUSYBOX_TARBALL`, `OUT_DIR`,
 `BUILD_DIR`, `JOBS`, `CROSS_COMPILE`. The result is a statically linked
 aarch64 ELF; confirm with `file tarball/m3/busybox` ("statically linked").
 
-The backend daemon is compiled separately from `daemon/murus-service.c` with a
-static aarch64 toolchain, for example:
-
-```sh
-mkdir -p tarball/m3
-aarch64-linux-gnu-gcc -static -O2 -s \
-  -o tarball/m3/murus-service daemon/murus-service.c
-```
-
-`guests/scripts/build-all.sh` consumes that prebuilt `tarball/m3/murus-service`
-(override with `SERVICE_BINARY`); it does not compile the daemon itself.
+The backend daemon is compiled from `daemon/murus-service.c` with a static
+aarch64 toolchain. `service-vm/scripts/build-service.sh` does this and writes
+`tarball/m3/murus-service`; `guests/scripts/build-all.sh` invokes it by default
+(use `SKIP_SERVICE=1` and `SERVICE_BINARY` to supply a prebuilt binary).
 The build currently uses the glibc-based `aarch64-linux-gnu-` toolchain
 because an aarch64 musl cross toolchain is not installed on this host. Musl is
 the intended long-term rootfs libc; switching toolchains only changes the
@@ -85,7 +88,8 @@ The service role runs from the initramfs (no `root=`). Its rootfs contains:
 ```
 /init                       role-aware or service-only shell init
 /bin/busybox                static BusyBox; applet symlinks in /bin and /sbin
-/usr/bin/murus-service      static M3 backend daemon
+/usr/bin/murus-service      static M3 backend daemon (blk/net/vsock)
+/usr/bin/vsock-test         static ADAS vsock smoke test (guests repo)
 /rootfs.ext2                ext2 image loaded into the daemon's 64 MiB RAM disk
 ```
 

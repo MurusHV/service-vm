@@ -7,9 +7,9 @@
   `[service] linux booted`; execs `/usr/bin/murus-service` if that file is
   executable; otherwise it stays in a sleep loop as PID 1. There is no
   systemd, no network login and no package manager.
-- `usr/bin/murus-service` — the compiled backend daemon is overlaid here by
-  the `guests` build from `tarball/m3/murus-service`; this tree does not vendor
-  the binary.
+- `usr/bin/murus-service` — the compiled blk/net/vsock backend daemon is
+  overlaid here by the `guests` build from `tarball/m3/murus-service`; this
+  tree does not vendor the binary.
 - `usr/bin/README.md` — notes explaining the backend binary path.
 
 The `guests` repository uses the `/usr` tree from this directory as an overlay

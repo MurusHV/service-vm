@@ -15,11 +15,18 @@ mount -n -t sysfs sysfs /sys 2>/dev/null || true
 mount -n -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mount -n -t tmpfs tmpfs /tmp 2>/dev/null || true
 
+# The kernel may warn about opening /dev/console early; make sure PID 1 and
+# the service daemon logs are visible on the PL011 when it exists.
+if [ -c /dev/ttyAMA0 ]; then
+    exec >/dev/ttyAMA0 2>&1
+fi
+
 echo "[service] linux booted"
 
-# Future virtio backend process (virtio-mmio register emulation and
-# virtqueue handling). No backend binary is shipped in M3; /usr/bin is reserved
-# so a compiled backend can be overlaid without changing init.
+# The compiled virtio backend process (virtio-mmio register emulation and
+# virtqueue handling) is overlaid at /usr/bin/murus-service by the guests
+# build. /usr/bin is kept separate so the service rootfs can be assembled
+# without a placeholder binary.
 if [ -x /usr/bin/murus-service ]; then
     echo "[service] starting /usr/bin/murus-service"
     exec /usr/bin/murus-service
