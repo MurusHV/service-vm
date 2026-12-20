@@ -7,19 +7,21 @@
  * pages read-write and the peer ADAS VM's RAM through /dev/mem. For each
  * device Murus also maps a read-only notification alias at reg_base+0x01000000;
  * stage 2 traps writes to that alias and forwards InterruptStatus writes to the
- * owning ADAS guest. The canonical page stays writable for reads and queue
- * shadow updates. It serves three devices:
+ * owning ADAS guest. The service VM's canonical page is writable; owner
+ * register writes arrive through the mailbox and feature/queue semantics are
+ * implemented here, including the selected-queue view exposed to the owner. It
+ * serves three devices:
  *
  *   blk   (device ID 2,  reg 0x0b000000): virtio-blk from a 64 MiB RAM disk
  *   net   (device ID 1,  reg 0x0b001000): internal 10.0.2.2 ARP/ICMP peer
  *   vsock (device ID 19, reg 0x0b002000): host CID 2, echo server on port 1234
  *
- * Device feature negotiation and queue setup are handled by the ADAS guest
- * driver directly on its read-only view of the register page. The service
- * backend reads the queue shadows at 0x200 + q*0x40, consumes the standard
- * split virtqueues in peer RAM and signals the owner by writing 1 to
- * InterruptStatus (offset 0x060) through the notification alias. This process
- * never needs the queue-selector window.
+ * Device feature negotiation and queue setup are intercepted by Murus: the
+ * owner sees no direct mapping of the register page, and each raw register
+ * write is delivered through the mailbox. This daemon implements feature
+ * selection, per-queue configuration and the selected-queue view, consumes the
+ * standard split virtqueues in peer RAM, and signals the owner by writing 1 to
+ * InterruptStatus (offset 0x060) through the notification alias.
  *
  * Queues (q0, q1, q2):
  *   blk   q0 request
@@ -59,10 +61,27 @@
 #define RAMDISK_SIZE (64u * 1024u * 1024u)
 #define SECTOR_SIZE 512u
 
+#define REG_DEVICE_FEATURES 0x010u
+#define REG_DEVICE_FEATURES_SEL 0x014u
+#define REG_QUEUE_SEL 0x030u
+#define REG_QUEUE_NUM 0x038u
+#define REG_QUEUE_READY 0x044u
+#define REG_QUEUE_NOTIFY 0x050u
 #define REG_INTERRUPT_STATUS 0x060u
+#define REG_STATUS 0x070u
+#define REG_QUEUE_DESC_LOW 0x080u
+#define REG_QUEUE_DESC_HIGH 0x084u
+#define REG_QUEUE_AVAIL_LOW 0x090u
+#define REG_QUEUE_AVAIL_HIGH 0x094u
+#define REG_QUEUE_USED_LOW 0x0a0u
+#define REG_QUEUE_USED_HIGH 0x0a4u
 #define REG_CONFIG 0x100u
-#define REG_QUEUE_SHADOW_BASE 0x200u
-#define REG_QUEUE_SHADOW_STRIDE 0x40u
+#define MAILBOX_HEAD 0x800u
+#define MAILBOX_ACK 0x804u
+#define MAILBOX_OFFSET 0x808u
+#define MAILBOX_SIZE 0x80cu
+#define MAILBOX_VALUE 0x810u
+#define MAILBOX_FLAGS 0x818u
 #define SHADOW_QUEUE_NUM 0x00u
 #define SHADOW_QUEUE_READY 0x04u
 #define SHADOW_QUEUE_DESC_LOW 0x08u
@@ -218,6 +237,14 @@ struct queue_state {
     uint16_t last_avail;
 };
 
+struct queue_config {
+    uint32_t ready;
+    uint32_t num;
+    uint64_t desc;
+    uint64_t avail;
+    uint64_t used;
+};
+
 struct device_state {
     const char *name;
     enum device_kind kind;
@@ -227,13 +254,150 @@ struct device_state {
     volatile uint8_t *regs;
     volatile uint8_t *notify;
     struct queue_state q[MAX_QUEUES];
+    struct queue_config cfg[MAX_QUEUES];
+    uint32_t feature_sel;
+    uint32_t queue_sel;
+    uint32_t status;
 };
 
 static struct device_state devices[DEV_COUNT] = {
-    {"blk", DEV_BLK, 1, 0x0b000000ull, 0, NULL, NULL, {{0}}},
-    {"net", DEV_NET, 3, 0x0b001000ull, 0, NULL, NULL, {{0}}},
-    {"vsock", DEV_VSOCK, 3, 0x0b002000ull, 0, NULL, NULL, {{0}}},
+    {"blk", DEV_BLK, 1, 0x0b000000ull, 0, NULL, NULL, {{0}}, {{0}}, 0, 0, 0},
+    {"net", DEV_NET, 3, 0x0b001000ull, 0, NULL, NULL, {{0}}, {{0}}, 0, 0, 0},
+    {"vsock", DEV_VSOCK, 3, 0x0b002000ull, 0, NULL, NULL, {{0}}, {{0}}, 0, 0, 0},
 };
+
+static inline uint32_t rd32_at(const volatile uint8_t *base, uint32_t off);
+static inline uint64_t rd64_at(const volatile uint8_t *base, uint32_t off);
+static inline void wr32_at(volatile uint8_t *base, uint32_t off, uint32_t v);
+
+static uint32_t feature_low(enum device_kind kind) {
+    switch (kind) {
+    case DEV_BLK:
+        return (1u << 9) | (1u << 11) | (1u << 13) | (1u << 14);
+    case DEV_NET:
+        return (1u << 3) | (1u << 5) | (1u << 16) | (1u << 17) | (1u << 23);
+    default:
+        return 0;
+    }
+}
+
+static void service_update_features(struct device_state *dev) {
+    uint32_t word = dev->feature_sel ? 1u : feature_low(dev->kind);
+    wr32_at(dev->regs, REG_DEVICE_FEATURES, word);
+}
+
+static void service_show_queue(struct device_state *dev) {
+    unsigned qi = dev->queue_sel;
+    if (qi >= MAX_QUEUES) {
+        return;
+    }
+    wr32_at(dev->regs, REG_QUEUE_NUM, dev->cfg[qi].num);
+    wr32_at(dev->regs, REG_QUEUE_READY, dev->cfg[qi].ready);
+    wr32_at(dev->regs, REG_QUEUE_DESC_LOW, (uint32_t)dev->cfg[qi].desc);
+    wr32_at(dev->regs, REG_QUEUE_DESC_HIGH, (uint32_t)(dev->cfg[qi].desc >> 32));
+    wr32_at(dev->regs, REG_QUEUE_AVAIL_LOW, (uint32_t)dev->cfg[qi].avail);
+    wr32_at(dev->regs, REG_QUEUE_AVAIL_HIGH, (uint32_t)(dev->cfg[qi].avail >> 32));
+    wr32_at(dev->regs, REG_QUEUE_USED_LOW, (uint32_t)dev->cfg[qi].used);
+    wr32_at(dev->regs, REG_QUEUE_USED_HIGH, (uint32_t)(dev->cfg[qi].used >> 32));
+}
+
+static void service_reset(struct device_state *dev) {
+    memset(dev->cfg, 0, sizeof dev->cfg);
+    for (unsigned i = 0; i < MAX_QUEUES; i++) {
+        dev->q[i].active = 0;
+        dev->q[i].last_avail = 0;
+    }
+    dev->feature_sel = 0;
+    dev->queue_sel = 0;
+    dev->status = 0;
+    wr32_at(dev->regs, REG_DEVICE_FEATURES_SEL, 0);
+    service_update_features(dev);
+    service_show_queue(dev);
+}
+
+static void service_register_write(struct device_state *dev, uint32_t off,
+                                   uint32_t size, uint64_t value) {
+    (void)size;
+    if (off == REG_STATUS) {
+        dev->status = (uint32_t)value;
+        if (value == 0) {
+            service_reset(dev);
+        }
+        return;
+    }
+    if (off == REG_DEVICE_FEATURES_SEL) {
+        dev->feature_sel = (uint32_t)value & 1u;
+        service_update_features(dev);
+        return;
+    }
+    if (off == REG_QUEUE_SEL) {
+        dev->queue_sel = (uint32_t)value;
+        service_show_queue(dev);
+        return;
+    }
+    if (off == REG_INTERRUPT_STATUS) {
+        uint32_t existing = rd32_at(dev->regs, REG_INTERRUPT_STATUS);
+        wr32_at(dev->regs, REG_INTERRUPT_STATUS, existing & ~(uint32_t)value);
+        return;
+    }
+    unsigned qi = dev->queue_sel;
+    if (qi >= MAX_QUEUES) {
+        return;
+    }
+    switch (off) {
+    case REG_QUEUE_NUM:
+        dev->cfg[qi].num = (uint32_t)value;
+        break;
+    case REG_QUEUE_READY:
+        dev->cfg[qi].ready = (uint32_t)value & 1u;
+        if (!dev->cfg[qi].ready) {
+            dev->q[qi].active = 0;
+            dev->q[qi].last_avail = 0;
+        }
+        break;
+    case REG_QUEUE_DESC_LOW:
+        dev->cfg[qi].desc = (dev->cfg[qi].desc & 0xffffffff00000000ull) | (uint32_t)value;
+        break;
+    case REG_QUEUE_DESC_HIGH:
+        dev->cfg[qi].desc = (dev->cfg[qi].desc & 0xffffffffull) | ((uint64_t)(uint32_t)value << 32);
+        break;
+    case REG_QUEUE_AVAIL_LOW:
+        dev->cfg[qi].avail = (dev->cfg[qi].avail & 0xffffffff00000000ull) | (uint32_t)value;
+        break;
+    case REG_QUEUE_AVAIL_HIGH:
+        dev->cfg[qi].avail = (dev->cfg[qi].avail & 0xffffffffull) | ((uint64_t)(uint32_t)value << 32);
+        break;
+    case REG_QUEUE_USED_LOW:
+        dev->cfg[qi].used = (dev->cfg[qi].used & 0xffffffff00000000ull) | (uint32_t)value;
+        break;
+    case REG_QUEUE_USED_HIGH:
+        dev->cfg[qi].used = (dev->cfg[qi].used & 0xffffffffull) | ((uint64_t)(uint32_t)value << 32);
+        break;
+    default:
+        break;
+    }
+}
+
+static bool service_mailbox(struct device_state *dev) {
+    if (!dev->regs) {
+        return false;
+    }
+    uint32_t head = rd32_at(dev->regs, MAILBOX_HEAD);
+    uint32_t ack = rd32_at(dev->regs, MAILBOX_ACK);
+    if (head == ack) {
+        return false;
+    }
+    uint32_t off = rd32_at(dev->regs, MAILBOX_OFFSET);
+    uint32_t size = rd32_at(dev->regs, MAILBOX_SIZE);
+    uint64_t value = rd64_at(dev->regs, MAILBOX_VALUE);
+    uint32_t flags = rd32_at(dev->regs, MAILBOX_FLAGS);
+    if (flags & 1u) {
+        service_register_write(dev, off, size, value);
+    }
+    __sync_synchronize();
+    wr32_at(dev->regs, MAILBOX_ACK, head);
+    return true;
+}
 
 static uint8_t *peer;
 static uint64_t peer_base = 0x51000000ull;
@@ -703,8 +867,7 @@ static bool queue_refresh(struct device_state *dev, unsigned qi, struct queue_vi
     if (!dev->regs) {
         return false;
     }
-    ready = rd32_at(dev->regs, REG_QUEUE_SHADOW_BASE + qi * REG_QUEUE_SHADOW_STRIDE +
-                               SHADOW_QUEUE_READY);
+    ready = dev->cfg[qi].ready;
     if (!(ready & 1u)) {
         if (q->active) {
             fprintf(stderr, "[murus-service] %s q%u reset\n", dev->name, qi);
@@ -713,16 +876,10 @@ static bool queue_refresh(struct device_state *dev, unsigned qi, struct queue_vi
         }
         return false;
     }
-    __sync_synchronize();
-    uint32_t off = REG_QUEUE_SHADOW_BASE + qi * REG_QUEUE_SHADOW_STRIDE;
-    uint32_t qnum32 = rd32_at(dev->regs, off + SHADOW_QUEUE_NUM);
-    uint64_t desc_pa = ((uint64_t)rd32_at(dev->regs, off + SHADOW_QUEUE_DESC_HIGH) << 32) |
-                       rd32_at(dev->regs, off + SHADOW_QUEUE_DESC_LOW);
-    uint64_t avail_pa = ((uint64_t)rd32_at(dev->regs, off + SHADOW_QUEUE_AVAIL_HIGH) << 32) |
-                        rd32_at(dev->regs, off + SHADOW_QUEUE_AVAIL_LOW);
-    uint64_t used_pa = ((uint64_t)rd32_at(dev->regs, off + SHADOW_QUEUE_USED_HIGH) << 32) |
-                       rd32_at(dev->regs, off + SHADOW_QUEUE_USED_LOW);
-    uint16_t qnum = (uint16_t)(qnum32 & 0xffffu);
+    uint16_t qnum = (uint16_t)(dev->cfg[qi].num & 0xffffu);
+    uint64_t desc_pa = dev->cfg[qi].desc;
+    uint64_t avail_pa = dev->cfg[qi].avail;
+    uint64_t used_pa = dev->cfg[qi].used;
     if (qnum == 0 || qnum > VIRTIO_QUEUE_MAX || !desc_pa || !avail_pa || !used_pa) {
         return false;
     }
@@ -1324,7 +1481,7 @@ static bool poll_vsock(struct device_state *dev) {
     /*
      * Queue 2 is the guest-to-host event ring. It only carries device
      * notifications; this backend has none to send, so the buffers remain
-     * posted. Refreshing it validates the shadow slot without consuming it.
+     * posted. Refreshing it validates the selected-queue view without consuming it.
      */
     (void)queue_refresh(dev, 2, &event_v);
     (void)queue_refresh(dev, 0, &event_v);
@@ -1353,6 +1510,9 @@ int main(void) {
     load_ramdisk();
     for (;;) {
         bool did = false;
+        for (unsigned i = 0; i < DEV_COUNT; i++) {
+            did |= service_mailbox(&devices[i]);
+        }
         crash_step = "poll_blk";
         if (devices[DEV_BLK].regs) {
             did |= poll_blk(&devices[DEV_BLK]);
