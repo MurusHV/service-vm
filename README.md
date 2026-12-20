@@ -85,10 +85,18 @@ The backend daemon is compiled from `daemon/murus-service.c` with a static
 aarch64 toolchain. `service-vm/scripts/build-service.sh` does this and writes
 `tarball/m3/murus-service`; `guests/scripts/build-all.sh` invokes it by default
 (use `SKIP_SERVICE=1` and `SERVICE_BINARY` to supply a prebuilt binary).
-The build currently uses the glibc-based `aarch64-linux-gnu-` toolchain
-because an aarch64 musl cross toolchain is not installed on this host. Musl is
-the intended long-term rootfs libc; switching toolchains only changes the
-BusyBox binary, not the configuration or rootfs layout.
+The service-VM userspace is **musl** static (`busybox` and `murus-service`),
+not the glibc sysroot. Provide an aarch64 musl cross toolchain and point
+`CROSS_COMPILE` at it, for example:
+
+```sh
+export CROSS_COMPILE=/opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-
+service-vm/scripts/build-busybox.sh
+service-vm/scripts/build-service.sh
+```
+
+The scripts prefer a musl `CROSS_COMPILE` when it is on `PATH`; the workspace
+artifacts and `guests/artifacts.lock` record the resulting musl binaries.
 
 ## Service-VM backend layout (M3)
 

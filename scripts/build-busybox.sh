@@ -20,7 +20,7 @@ TARBALL=${BUSYBOX_TARBALL:-$TARBALL_DIR/busybox-1.36.1.tar.bz2}
 CHECKSUM=${BUSYBOX_CHECKSUM:-$REPO_ROOT/busybox/busybox-1.36.1.sha256}
 CONFIG=${BUSYBOX_CONFIG:-$REPO_ROOT/busybox/murus-busybox.config}
 OUT=${OUT:-$OUT_DIR/busybox}
-CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
+CROSS_COMPILE=${CROSS_COMPILE:-}
 ARCH=arm64
 PYTHON=${PYTHON:-python3}
 export PYTHONDONTWRITEBYTECODE=1
@@ -31,6 +31,13 @@ for dir in "${TOOLCHAIN_BIN:-$HOME/.local/aarch64-unknown-linux-gnu/bin}" "${LOC
     fi
 done
 export PATH
+if [ -z "${CROSS_COMPILE:-}" ]; then
+    if command -v aarch64-linux-musl-gcc >/dev/null 2>&1; then
+        CROSS_COMPILE=aarch64-linux-musl-
+    else
+        CROSS_COMPILE=aarch64-linux-gnu-
+    fi
+fi
 
 if ! command -v "${CROSS_COMPILE}gcc" >/dev/null 2>&1; then
     echo "build-busybox: ${CROSS_COMPILE}gcc not found; set PATH or CROSS_COMPILE" >&2

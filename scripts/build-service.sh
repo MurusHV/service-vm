@@ -13,8 +13,7 @@ WORKSPACE_ROOT=${WORKSPACE_ROOT:-$(CDPATH= cd -- "$REPO_ROOT/.." && pwd)}
 OUT_DIR=${OUT_DIR:-$WORKSPACE_ROOT/tarball/m3}
 OUT=${OUT:-$OUT_DIR/murus-service}
 SOURCE=${SOURCE:-$REPO_ROOT/daemon/murus-service.c}
-CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
-CC=${CC:-${CROSS_COMPILE}gcc}
+CROSS_COMPILE=${CROSS_COMPILE:-}
 
 for dir in "${TOOLCHAIN_BIN:-$HOME/.local/aarch64-unknown-linux-gnu/bin}" "${LOCAL_BIN:-$HOME/.local/bin}"; do
     if [ -d "$dir" ]; then
@@ -22,6 +21,14 @@ for dir in "${TOOLCHAIN_BIN:-$HOME/.local/aarch64-unknown-linux-gnu/bin}" "${LOC
     fi
 done
 export PATH
+if [ -z "${CROSS_COMPILE:-}" ]; then
+    if command -v aarch64-linux-musl-gcc >/dev/null 2>&1; then
+        CROSS_COMPILE=aarch64-linux-musl-
+    else
+        CROSS_COMPILE=aarch64-linux-gnu-
+    fi
+fi
+CC=${CC:-${CROSS_COMPILE}gcc}
 
 if ! command -v "$CC" >/dev/null 2>&1; then
     echo "build-service: $CC not found; set PATH, CROSS_COMPILE or CC" >&2
