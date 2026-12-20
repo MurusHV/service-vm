@@ -3,6 +3,22 @@
 
 # Murus service VM
 
+## Workspace checkout
+
+The complete Phase 1 workspace (six repositories) is described by the
+[`manifest`](https://github.com/MurusHV/manifest) repository:
+
+```sh
+repo init -u https://gitee.com/murus/manifest.git -b develop
+repo sync -j4
+```
+
+This repository is checked out as the sibling `service-vm/` of `murus/` and
+`guests/`. The end-to-end build order and toolchain requirements are in
+[`manifest/README.md`](https://github.com/MurusHV/manifest/blob/develop/README.md)
+and `murus/doc/toolchain-setup.md`.
+
+
 Inputs for the Murus service-VM user space: the static BusyBox configuration,
 the service-only `/init`, and the M3 service-VM backend daemon. The actual
 kernel, initramfs and image assembly scripts live in the sibling `guests`
@@ -41,8 +57,9 @@ the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
   register pages (`blk`, `net`, `vsock`) and the peer ADAS RAM via `/dev/mem`,
   loads `/rootfs.ext2` into a 64 MiB RAM disk, and serves virtio-blk,
   virtio-net (ARP and ICMP echo for internal peer `10.0.2.2`) and virtio-vsock
-  (CID 2 echo server on port 1234). Murus traps every owner register read and
-  write and sends raw writes to this daemon through a mailbox at `0x800`; the
+  (CID 2 echo server on port 1234). The owner has a read-only mapping of the
+  register page (reads are direct); every owner write traps in Murus and is
+  forwarded as a raw event to this daemon through a mailbox at `0x800`. The
   daemon implements feature words, per-queue configuration and the
   selected-queue view exposed in the shared page (`service_show_queue`).
   Completions interrupt the owner by writing `InterruptStatus` through the
@@ -52,8 +69,8 @@ the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
   `reg_base+0x01000000`; the daemon maps both and also accepts named
   `murus.virtio_blk/net/vsock=` and
   `murus.virtio_notify_blk/net/vsock=` tokens, which take precedence. The
-  canonical page is read-write for the service VM; the owner has no direct
-  access, and the alias is used for interrupts. Peer RAM is mapped through
+  canonical page is read-write for the service VM; the owner is read-only and
+  the alias is used for interrupts. Peer RAM is mapped through
   `/dev/mem` as Device memory in this guest, so descriptor payloads are copied
   with byte-wise volatile loads/stores; a wide unaligned access would raise
   SIGBUS even when the address is backed by Normal memory at stage 2. The daemon installs
