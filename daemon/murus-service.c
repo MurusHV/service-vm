@@ -45,6 +45,12 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <net/if.h>
+#include <linux/if_packet.h>
+#include <linux/if_ether.h>
+#include <poll.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -54,6 +60,7 @@
 #define SECTOR_SIZE 512u
 
 #define REG_INTERRUPT_STATUS 0x060u
+#define REG_CONFIG 0x100u
 #define REG_QUEUE_SHADOW_BASE 0x200u
 #define REG_QUEUE_SHADOW_STRIDE 0x40u
 #define SHADOW_QUEUE_NUM 0x00u
@@ -72,6 +79,8 @@
 #define VIRTIO_BLK_T_OUT 1u
 #define VIRTIO_BLK_T_FLUSH 4u
 #define VIRTIO_BLK_T_GET_ID 8u
+#define VIRTIO_BLK_T_DISCARD 11u
+#define VIRTIO_BLK_T_WRITE_ZEROS 13u
 
 #define VIRTIO_NET_HDR_LEN 12u
 #define HOST_MAC_0 0x52u
@@ -222,7 +231,7 @@ struct device_state {
 
 static struct device_state devices[DEV_COUNT] = {
     {"blk", DEV_BLK, 1, 0x0b000000ull, 0, NULL, NULL, {{0}}},
-    {"net", DEV_NET, 2, 0x0b001000ull, 0, NULL, NULL, {{0}}},
+    {"net", DEV_NET, 3, 0x0b001000ull, 0, NULL, NULL, {{0}}},
     {"vsock", DEV_VSOCK, 3, 0x0b002000ull, 0, NULL, NULL, {{0}}},
 };
 
@@ -230,11 +239,16 @@ static uint8_t *peer;
 static uint64_t peer_base = 0x51000000ull;
 static uint64_t peer_size = 0x10000000ull;
 static uint8_t *ramdisk;
+static int host_blk_fd = -1;
+static int host_net_fd = -1;
+static int host_vsock_fd = -1;
+static uint8_t host_blk_buf[GATHER_SIZE];
+static uint8_t host_net_rx[VIRTIO_NET_HDR_LEN + 2048];
 static uint32_t host_fwd_cnt;
 static uint8_t gather_buf[GATHER_SIZE];
 static uint8_t reply_buf[GATHER_SIZE];
 
-static const uint8_t host_mac[6] = {
+static uint8_t host_mac[6] = {
     HOST_MAC_0, HOST_MAC_1, HOST_MAC_2, HOST_MAC_3, HOST_MAC_4, HOST_MAC_5,
 };
 static const uint8_t host_ip[4] = {10, 0, 2, 2};
@@ -593,7 +607,66 @@ static void map_regions(void) {
             (unsigned long long)peer_base, (unsigned long long)peer_size);
 }
 
+static void host_backend_init(void) {
+    /* Use the MAC that the hypervisor exposes in the virtio-net config page;
+     * this is the per-VM configured, stable MAC. */
+    if (devices[DEV_NET].regs) {
+        for (int i = 0; i < 6; i++) {
+            host_mac[i] = devices[DEV_NET].regs[REG_CONFIG + i];
+        }
+    }
+    /* M4 host net: the service VM sees its QEMU virtio-net-pci NIC as eth0.
+     * We bridge raw Ethernet frames, so no IP/DHCP configuration is needed;
+     * the interface only has to be administratively up for AF_PACKET TX. */
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    strncpy(ifr.ifr_name, "eth0", IFNAMSIZ - 1);
+    int ctl = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ctl >= 0) {
+        if (ioctl(ctl, SIOCGIFFLAGS, &ifr) == 0) {
+            ifr.ifr_flags |= IFF_UP | IFF_RUNNING | IFF_PROMISC;
+            (void)ioctl(ctl, SIOCSIFFLAGS, &ifr);
+        }
+        close(ctl);
+    }
+    host_net_fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    if (host_net_fd >= 0) {
+        struct sockaddr_ll sll;
+        memset(&sll, 0, sizeof sll);
+        sll.sll_family = AF_PACKET;
+        sll.sll_protocol = htons(ETH_P_ALL);
+        sll.sll_ifindex = if_nametoindex("eth0");
+        if (sll.sll_ifindex == 0 ||
+            bind(host_net_fd, (struct sockaddr *)&sll, sizeof sll) != 0) {
+            close(host_net_fd);
+            host_net_fd = -1;
+        } else {
+            fprintf(stderr, "[murus-service] host net backend eth0\n");
+        }
+    }
+    /* The virtio-serial-pci device is enumerated after host blk/net, so its
+     * port is usually /dev/vport2p1 rather than vport0p1. Probe the common
+     * port numbers and use the first one that exists. */
+    for (int i = 0; i < 8; i++) {
+        char path[32];
+        snprintf(path, sizeof path, "/dev/vport%dp1", i);
+        host_vsock_fd = open(path, O_RDWR | O_NOCTTY);
+        if (host_vsock_fd >= 0) {
+            fprintf(stderr, "[murus-service] host vsock backend %s\n", path);
+            break;
+        }
+    }
+}
+
 static void load_ramdisk(void) {
+    /* M4 host backend: a PCIe virtio-blk device exported by QEMU appears as
+     * /dev/vda in the service VM. Prefer it when present; otherwise fall back
+     * to the M3 RAM disk used on configurations without host PCIe. */
+    host_blk_fd = open("/dev/vda", O_RDWR);
+    if (host_blk_fd >= 0) {
+        fprintf(stderr, "[murus-service] host blk backend /dev/vda\n");
+        return;
+    }
     ramdisk = mmap(NULL, RAMDISK_SIZE, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ramdisk == MAP_FAILED) {
@@ -785,6 +858,35 @@ static bool rx_send(struct device_state *dev, unsigned qi, const uint8_t *data, 
 
 /* ---- virtio-blk ------------------------------------------------------- */
 
+struct virtio_blk_range {
+    uint64_t sector;
+    uint32_t num_sectors;
+    uint32_t flags;
+} __attribute__((packed));
+
+static bool zero_backend_range(uint64_t off, uint64_t len) {
+    if (off > RAMDISK_SIZE || len > RAMDISK_SIZE - off) {
+        return false;
+    }
+    if (host_blk_fd >= 0) {
+        memset(host_blk_buf, 0, sizeof host_blk_buf);
+        while (len > 0) {
+            size_t chunk = len > sizeof host_blk_buf ? sizeof host_blk_buf : (size_t)len;
+            if (pwrite(host_blk_fd, host_blk_buf, chunk, (off_t)off) != (ssize_t)chunk) {
+                return false;
+            }
+            off += chunk;
+            len -= chunk;
+        }
+        return true;
+    }
+    if (!ramdisk) {
+        return false;
+    }
+    memset(ramdisk + off, 0, (size_t)len);
+    return true;
+}
+
 static void process_blk(struct device_state *dev, struct queue_state *q,
                         struct queue_view *v, uint16_t head) {
     crash_step = "blk_request";
@@ -818,22 +920,77 @@ static void process_blk(struct device_state *dev, struct queue_state *q,
                 break;
             }
             if (hdr.type == VIRTIO_BLK_T_IN) {
-                if (!(d->flags & VIRTQ_DESC_F_WRITE) ||
-                    !peer_copy_to(d->addr, ramdisk + byte_off, d->len)) {
+                if (!(d->flags & VIRTQ_DESC_F_WRITE) || d->len > sizeof host_blk_buf) {
+                    status = 1;
+                    break;
+                }
+                if (host_blk_fd >= 0) {
+                    ssize_t n = pread(host_blk_fd, host_blk_buf, d->len,
+                                      (off_t)byte_off);
+                    if (n < 0 || (size_t)n < d->len) {
+                        memset(host_blk_buf + (n > 0 ? (size_t)n : 0), 0,
+                               d->len - (n > 0 ? (size_t)n : 0));
+                    }
+                    if (!peer_copy_to(d->addr, host_blk_buf, d->len)) {
+                        status = 1;
+                        break;
+                    }
+                } else if (!peer_copy_to(d->addr, ramdisk + byte_off, d->len)) {
                     status = 1;
                     break;
                 }
                 used_len += d->len;
             } else {
-                if ((d->flags & VIRTQ_DESC_F_WRITE) ||
-                    !peer_copy_from(ramdisk + byte_off, d->addr, d->len)) {
+                if ((d->flags & VIRTQ_DESC_F_WRITE) || d->len > sizeof host_blk_buf) {
+                    status = 1;
+                    break;
+                }
+                if (host_blk_fd >= 0) {
+                    if (!peer_copy_from(host_blk_buf, d->addr, d->len) ||
+                        pwrite(host_blk_fd, host_blk_buf, d->len,
+                               (off_t)byte_off) != (ssize_t)d->len) {
+                        status = 1;
+                        break;
+                    }
+                } else if (!peer_copy_from(ramdisk + byte_off, d->addr, d->len)) {
                     status = 1;
                     break;
                 }
             }
             off += d->len;
         }
+    } else if (hdr.type == VIRTIO_BLK_T_DISCARD ||
+               hdr.type == VIRTIO_BLK_T_WRITE_ZEROS) {
+        for (size_t i = 1; i + 1 < n; i++) {
+            struct vring_desc *d = &v->desc[chain[i]];
+            if (d->len == 0) {
+                continue;
+            }
+            if (d->len > sizeof host_blk_buf ||
+                !peer_copy_from(host_blk_buf, d->addr, d->len)) {
+                status = 1;
+                break;
+            }
+            size_t pos = 0;
+            while (pos + sizeof(struct virtio_blk_range) <= d->len) {
+                struct virtio_blk_range r;
+                memcpy(&r, host_blk_buf + pos, sizeof r);
+                pos += sizeof r;
+                uint64_t byte_off = r.sector * SECTOR_SIZE;
+                uint64_t byte_len = (uint64_t)r.num_sectors * SECTOR_SIZE;
+                if (!zero_backend_range(byte_off, byte_len)) {
+                    status = 1;
+                    break;
+                }
+            }
+            if (status != 0) {
+                break;
+            }
+        }
     } else if (hdr.type == VIRTIO_BLK_T_FLUSH || hdr.type == VIRTIO_BLK_T_GET_ID) {
+        if (hdr.type == VIRTIO_BLK_T_FLUSH && host_blk_fd >= 0) {
+            (void)fsync(host_blk_fd);
+        }
         status = 0;
     } else {
         status = 2;
@@ -977,6 +1134,11 @@ static void process_net_tx(struct device_state *dev, struct queue_state *q,
         size_t frame_len = total - VIRTIO_NET_HDR_LEN;
         uint16_t type = ntohs(eth->type);
         crash_step = "net_reply";
+        if (host_net_fd >= 0) {
+            (void)send(host_net_fd, gather_buf + VIRTIO_NET_HDR_LEN, frame_len, 0);
+            complete(dev, q, v, head, 0);
+            return;
+        }
         if (type == 0x0806) {
             (void)net_reply_arp(dev, eth, frame_len);
         } else if (type == 0x0800) {
@@ -984,6 +1146,35 @@ static void process_net_tx(struct device_state *dev, struct queue_state *q,
         }
     }
     complete(dev, q, v, head, 0);
+}
+
+static void process_net_ctrl(struct device_state *dev, struct queue_state *q,
+                             struct queue_view *v, uint16_t head) {
+    uint16_t chain[MAX_CHAIN];
+    size_t n = desc_chain(v->desc, q->qnum, head, chain, MAX_CHAIN);
+    if (n < 2) {
+        return;
+    }
+    size_t total = 0;
+    if (!gather_chain(v, chain, n, gather_buf, sizeof gather_buf, &total) || total < 2) {
+        return;
+    }
+    uint8_t *status = gather_buf; /* not used for status; send via last desc */
+    struct vring_desc *sd = &v->desc[chain[n - 1]];
+    uint8_t result = 0;
+    uint8_t class = gather_buf[0];
+    uint8_t cmd = gather_buf[1];
+    if (class == 1 && cmd == 1 && total >= 8) {
+        /* VIRTIO_NET_CTRL_MAC / VIRTIO_NET_CTRL_MAC_ADDR_SET */
+        for (int i = 0; i < 6; i++) {
+            host_mac[i] = gather_buf[2 + i];
+        }
+    }
+    (void)status;
+    if (sd->len >= 1) {
+        (void)peer_copy_to(sd->addr, &result, 1);
+    }
+    complete(dev, q, v, head, 1);
 }
 
 static bool poll_net(struct device_state *dev) {
@@ -1004,6 +1195,31 @@ static bool poll_net(struct device_state *dev) {
         tx_q->last_avail++;
         process_net_tx(dev, tx_q, &tx_v, head);
         did = true;
+    }
+    if (host_net_fd >= 0) {
+        for (;;) {
+            ssize_t n = recv(host_net_fd, host_net_rx + VIRTIO_NET_HDR_LEN,
+                             sizeof host_net_rx - VIRTIO_NET_HDR_LEN, MSG_DONTWAIT);
+            if (n <= 0) {
+                break;
+            }
+            memset(host_net_rx, 0, VIRTIO_NET_HDR_LEN);
+            (void)rx_send(dev, 0, host_net_rx,
+                          (size_t)n + VIRTIO_NET_HDR_LEN);
+            did = true;
+        }
+    }
+    struct queue_view ctrl_v;
+    if (queue_refresh(dev, 2, &ctrl_v)) {
+        struct queue_state *ctrl_q = &dev->q[2];
+        __sync_synchronize();
+        uint16_t avail_idx = ctrl_v.avail->idx;
+        while (ctrl_q->last_avail != avail_idx) {
+            uint16_t head = ctrl_v.avail->ring[ctrl_q->last_avail % ctrl_q->qnum];
+            ctrl_q->last_avail++;
+            process_net_ctrl(dev, ctrl_q, &ctrl_v, head);
+            did = true;
+        }
     }
     return did;
 }
@@ -1055,7 +1271,36 @@ static void process_vsock_tx(struct device_state *dev, struct queue_state *q,
                     break;
                 case VIRTIO_VSOCK_OP_RW:
                     host_fwd_cnt += payload_len;
-                    (void)vsock_send(dev, h, VIRTIO_VSOCK_OP_RW, payload, payload_len);
+                    if (host_vsock_fd >= 0 && payload_len <= 2048) {
+                        ssize_t wn = write(host_vsock_fd, payload, payload_len);
+                        struct pollfd pfd;
+                        pfd.fd = host_vsock_fd;
+                        pfd.events = POLLIN;
+                        pfd.revents = 0;
+                        uint8_t echo[2048];
+                        size_t got = 0;
+                        if (wn == (ssize_t)payload_len &&
+                            poll(&pfd, 1, 2000) > 0) {
+                            while (got < payload_len) {
+                                ssize_t rn = read(host_vsock_fd, echo + got,
+                                                  payload_len - got);
+                                if (rn <= 0) {
+                                    break;
+                                }
+                                got += (size_t)rn;
+                            }
+                        }
+                        if (got == payload_len) {
+                            (void)vsock_send(dev, h, VIRTIO_VSOCK_OP_RW,
+                                             echo, payload_len);
+                        } else {
+                            (void)vsock_send(dev, h, VIRTIO_VSOCK_OP_RST,
+                                             NULL, 0);
+                        }
+                    } else {
+                        (void)vsock_send(dev, h, VIRTIO_VSOCK_OP_RW,
+                                         payload, payload_len);
+                    }
                     break;
                 case VIRTIO_VSOCK_OP_CREDIT_REQUEST:
                     (void)vsock_send(dev, h, VIRTIO_VSOCK_OP_CREDIT_UPDATE, NULL, 0);
@@ -1104,6 +1349,7 @@ int main(void) {
     fprintf(stderr, "[murus-service] starting\n");
     parse_cmdline();
     map_regions();
+    host_backend_init();
     load_ramdisk();
     for (;;) {
         bool did = false;
