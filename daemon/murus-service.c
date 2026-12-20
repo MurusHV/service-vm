@@ -1436,8 +1436,10 @@ static void process_vsock_tx(struct device_state *dev, struct queue_state *q,
                         pfd.revents = 0;
                         uint8_t echo[2048];
                         size_t got = 0;
+                        /* QEMU TCG + host chardev echo can take longer than
+                         * 2s under load; leave headroom for CI. */
                         if (wn == (ssize_t)payload_len &&
-                            poll(&pfd, 1, 2000) > 0) {
+                            poll(&pfd, 1, 5000) > 0) {
                             while (got < payload_len) {
                                 ssize_t rn = read(host_vsock_fd, echo + got,
                                                   payload_len - got);
