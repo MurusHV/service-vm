@@ -110,13 +110,16 @@ not the glibc sysroot. Provide an aarch64 musl cross toolchain and point
 `CROSS_COMPILE` at it, for example:
 
 ```sh
-export CROSS_COMPILE=/opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-
+export CROSS_COMPILE=/opt/musl/bin/aarch64-linux-musl-
 service-vm/scripts/build-busybox.sh
 service-vm/scripts/build-service.sh
 ```
 
 The scripts prefer a musl `CROSS_COMPILE` when it is on `PATH`; the workspace
-artifacts and `guests/artifacts.lock` record the resulting musl binaries.
+artifacts and `guests/artifacts.lock` record the resulting musl binaries. The
+CI and this workspace can install a minimal Alpine v3.20 musl 1.2.5 sysroot
+with `guests/scripts/install-musl-toolchain.sh`, which creates the
+`aarch64-linux-musl-gcc` wrapper used by these scripts.
 
 ## Service-VM backend layout (M3)
 
