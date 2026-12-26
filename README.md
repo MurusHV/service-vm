@@ -40,8 +40,7 @@ generation approach and [`rootfs/README.md`](rootfs/README.md) for the init.
 | `LICENSES/Apache-2.0.txt`, `LICENSES/GPL-2.0-only.txt` | — | Full license texts |
 
 Every source file carries an SPDX header; `REUSE.toml` annotates the files
-that cannot (the top-level `LICENSE` and `artifacts.lock`, the latter in
-`guests`). `LICENSE` is the aggregate Apache-2.0 license for Murus-owned work;
+that cannot (the top-level `LICENSE`). `LICENSE` is the aggregate Apache-2.0 license for Murus-owned work;
 the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
 
 ## Contents
@@ -116,7 +115,7 @@ service-vm/scripts/build-service.sh
 ```
 
 The scripts prefer a musl `CROSS_COMPILE` when it is on `PATH`; the workspace
-artifacts and `guests/artifacts.lock` record the resulting musl binaries. The
+artifacts and the untracked `tarball/m3/SHA256SUMS` record the resulting musl binaries. The
 CI and this workspace can install a minimal Alpine v3.20 musl 1.2.5 sysroot
 with `guests/scripts/install-musl-toolchain.sh`, which creates the
 `aarch64-linux-musl-gcc` wrapper used by these scripts.
