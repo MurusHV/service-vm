@@ -46,6 +46,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -111,6 +112,7 @@
 
 #define VSOCK_CID_HOST 2ull
 #define VSOCK_PORT_ECHO 1234u
+#define VSOCK_PORT_TEST_HALT 1235u
 #define VSOCK_BUF_ALLOC (64u * 1024u)
 #define VIRTIO_VSOCK_TYPE_STREAM 1u
 #define VIRTIO_VSOCK_OP_INVALID 0u
@@ -412,6 +414,8 @@ static uint8_t *ramdisk;
 static int host_blk_fd = -1;
 static int host_net_fd = -1;
 static int host_vsock_fd = -1;
+static bool sa004_test_halt;
+static bool sa004_halt_requested;
 static uint8_t host_blk_buf[GATHER_SIZE];
 static uint8_t host_net_rx[VIRTIO_NET_HDR_LEN + 2048];
 static uint32_t host_fwd_cnt;
@@ -661,7 +665,9 @@ static void parse_cmdline(void) {
     bool named_notify[DEV_COUNT] = {false, false, false};
     char *save = NULL;
     for (char *tok = strtok_r(cmdline, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
-        if (strncmp(tok, "murus.peer_ram=", 15) == 0) {
+        if (strcmp(tok, "murus.sa004_test=halt") == 0) {
+            sa004_test_halt = true;
+        } else if (strncmp(tok, "murus.peer_ram=", 15) == 0) {
             unsigned long long b = 0, s = 0;
             if (sscanf(tok + 15, "%llx:%llx", &b, &s) == 2 && b && s) {
                 peer_base = b;
@@ -1452,18 +1458,24 @@ static bool vsock_send(struct device_state *dev, const struct virtio_vsock_hdr *
     struct virtio_vsock_hdr *h = (struct virtio_vsock_hdr *)reply_buf;
     h->src_cid = VSOCK_CID_HOST;
     h->dst_cid = req->src_cid;
-    h->src_port = VSOCK_PORT_ECHO;
+    h->src_port = req->dst_port;
     h->dst_port = req->src_port;
     h->len = payload_len;
     h->type = req->type;
     h->op = op;
     h->flags = 0;
     h->buf_alloc = VSOCK_BUF_ALLOC;
-    h->fwd_cnt = host_fwd_cnt;
+    /* fwd_cnt is per connection.  A RESPONSE starts a fresh receive window;
+     * otherwise a previous connection's consumed bytes would be acknowledged
+     * against the new socket's zero tx_cnt and underflow the guest's credit
+     * calculation. */
+    h->fwd_cnt = op == VIRTIO_VSOCK_OP_RESPONSE ? 0u : host_fwd_cnt;
     if (payload_len) {
         memcpy(reply_buf + sizeof(struct virtio_vsock_hdr), payload, payload_len);
     }
-    return rx_send(dev, 0, reply_buf, sizeof(struct virtio_vsock_hdr) + payload_len);
+    bool sent = rx_send(dev, 0, reply_buf,
+                        sizeof(struct virtio_vsock_hdr) + payload_len);
+    return sent;
 }
 
 static void process_vsock_tx(struct device_state *dev, struct queue_state *q,
@@ -1480,14 +1492,31 @@ static void process_vsock_tx(struct device_state *dev, struct queue_state *q,
         const struct virtio_vsock_hdr *h =
             (const struct virtio_vsock_hdr *)gather_buf;
         uint32_t payload_len = h->len;
+        bool echo_port = h->dst_port == VSOCK_PORT_ECHO;
+        bool halt_port = sa004_test_halt && h->dst_port == VSOCK_PORT_TEST_HALT;
         if (payload_len <= total - sizeof *h && h->type == VIRTIO_VSOCK_TYPE_STREAM &&
-            h->dst_cid == VSOCK_CID_HOST && h->dst_port == VSOCK_PORT_ECHO) {
+            h->dst_cid == VSOCK_CID_HOST && (echo_port || halt_port)) {
             const uint8_t *payload = gather_buf + sizeof *h;
+            if (halt_port && h->op != VIRTIO_VSOCK_OP_REQUEST &&
+                h->op != VIRTIO_VSOCK_OP_SHUTDOWN &&
+                h->op != VIRTIO_VSOCK_OP_CREDIT_REQUEST &&
+                h->op != VIRTIO_VSOCK_OP_CREDIT_UPDATE &&
+                !(h->op == VIRTIO_VSOCK_OP_RW && payload_len == 4 &&
+                  memcmp(payload, "halt", 4) == 0)) {
+                (void)vsock_send(dev, h, VIRTIO_VSOCK_OP_RST, NULL, 0);
+                complete(dev, q, v, head, 0);
+                return;
+            }
             switch (h->op) {
                 case VIRTIO_VSOCK_OP_REQUEST:
                     (void)vsock_send(dev, h, VIRTIO_VSOCK_OP_RESPONSE, NULL, 0);
                     break;
                 case VIRTIO_VSOCK_OP_RW:
+                    if (halt_port) {
+                        sa004_halt_requested = true;
+                        (void)vsock_send(dev, h, VIRTIO_VSOCK_OP_RW, payload, payload_len);
+                        break;
+                    }
                     host_fwd_cnt += payload_len;
                     if (host_vsock_fd >= 0 && payload_len <= 2048) {
                         ssize_t wn = write(host_vsock_fd, payload, payload_len);
@@ -1571,7 +1600,25 @@ int main(void) {
     map_regions();
     host_backend_init();
     load_ramdisk();
+    if (sa004_test_halt) {
+        fprintf(stderr,
+                "[murus-service] test halt control ready on vsock port %u\n",
+                VSOCK_PORT_TEST_HALT);
+    }
     for (;;) {
+        if (sa004_halt_requested) {
+            fprintf(stderr,
+                    "[murus-service] isolation-2 halt requested via vsock port %u\n",
+                    VSOCK_PORT_TEST_HALT);
+            sync();
+            if (reboot(RB_POWER_OFF) != 0) {
+                fprintf(stderr, "[murus-service] poweroff failed: %s\n",
+                        strerror(errno));
+            }
+            for (;;) {
+                pause();
+            }
+        }
         bool did = false;
         for (unsigned i = 0; i < DEV_COUNT; i++) {
             did |= service_mailbox(&devices[i]);

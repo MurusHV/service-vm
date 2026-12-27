@@ -56,7 +56,12 @@ the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
   register pages (`blk`, `net`, `vsock`) and the peer ADAS RAM via `/dev/mem`,
   loads `/rootfs.ext2` into a 64 MiB RAM disk, and serves virtio-blk,
   virtio-net (ARP and ICMP echo for internal peer `10.0.2.2`) and virtio-vsock
-  (CID 2 echo server on port 1234). The owner has a read-only mapping of the
+  (CID 2 echo server on port 1234). With the explicit test-only boot token
+  `murus.sa004_test=halt`, the daemon also exposes vsock control port 1235
+  after backend initialization; a `halt` request there prints
+  `isolation-2 halt requested` and initiates the deliberate service-VM
+  poweroff for the fault-isolation test. No fixed timer schedules that halt.
+  The owner has a read-only mapping of the
   register page (reads are direct); every owner write traps in Murus and is
   forwarded as a raw event to this daemon through a mailbox at `0x800`. The
   daemon implements feature words, per-queue configuration and the
