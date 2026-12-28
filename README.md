@@ -16,7 +16,7 @@ repo sync -j4
 This repository is checked out as the sibling `service-vm/` of `murus/` and
 `guests/`. The end-to-end build order and toolchain requirements are in
 [`manifest/README.md`](https://github.com/MurusHV/manifest/blob/develop/README.md)
-and `murus/doc/toolchain-setup.md`.
+and `docs/murus-archive/design/toolchain-setup.md`.
 
 
 Inputs for the Murus service-VM user space: the static BusyBox configuration,
