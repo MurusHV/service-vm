@@ -22,8 +22,9 @@ and `docs/murus-archive/design/toolchain-setup.md`.
 Inputs for the Murus service-VM user space: the static BusyBox configuration,
 the service-only `/init`, and the service-VM backend daemon. The actual
 kernel, initramfs and image assembly scripts live in the sibling `guests`
-repository; this repository supplies the BusyBox binary and the service-VM
-`/usr` overlay used by that build.
+repository; this repository supplies the BusyBox binary, the service-only
+`/init` and the service-VM `/usr` overlay used only by the service role
+image. Guest1/guest2 images consume no service overlay or daemon.
 
 BusyBox itself is consumed as the pinned upstream 1.36.1 tarball (no fork
 repository). See [`busybox/README.md`](busybox/README.md) for the config
@@ -49,9 +50,12 @@ the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
   `CONFIG_STATIC=y`, ash/sh, mount, mdev, ip, ifconfig, udhcpc, sleep,
   switch_root and the standard utility applets.
 - `busybox/busybox-1.36.1.sha256` — upstream URL, mirror, tag and SHA-256.
-- `rootfs/init` — service-VM init. Mounts proc/sys/dev/tmpfs, prints
-  `[service] linux booted`, execs `/usr/bin/murus-service` when present, and
-  otherwise sleeps (PID 1 never exits; no systemd).
+- `rootfs/init` — service-VM-only init used by the service role image. Mounts
+  proc/sys/dev/tmpfs, switches to a `root=/dev/vd*` rootfs when present,
+  reads `/etc/murus-role`, prints `murus-role: service` and `[service] linux
+  booted`, supports `murus.console=shell`, and execs
+  `/usr/bin/murus-service` only when the command line advertises `murus.virtio=`;
+  otherwise it stays alive as PID 1 (no systemd). It does not run guest tests.
 - `daemon/murus-service.c` — service-VM backend. Maps the three virtio-mmio
   register pages (`blk`, `net`, `vsock`) and the peer ADAS RAM via `/dev/mem`,
   loads `/rootfs.ext2` into a 64 MiB RAM disk, and serves virtio-blk,
@@ -81,9 +85,10 @@ the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
   SIGBUS/SIGSEGV diagnostics (fault address, PC, current step and whether the
   address is in peer RAM or an MMIO/notify page). Licensed Apache-2.0.
 - `rootfs/usr/bin/README.md` — explains that `/usr/bin/murus-service` is the
-  backend path. The compiled daemon is supplied as `tarball/artifacts/murus-service`
-  and overlaid into both the rootfs and the initramfs by the `guests` build;
-  no shell-script placeholder is shipped.
+  backend path. The compiled daemon is supplied as
+  `tarball/artifacts/murus-service` and overlaid only into the service role
+  rootfs and initramfs by the `guests` build; guest role images contain no
+  service overlay or daemon, and no shell-script placeholder is shipped.
 - `scripts/build-busybox.sh` — verifies/downloads the BusyBox tarball, installs
   the tracked config, builds static aarch64 BusyBox and writes
   `tarball/artifacts/busybox` in the workspace.
@@ -127,18 +132,23 @@ with `guests/scripts/install-musl-toolchain.sh`, which creates the
 
 ## Service-VM backend layout
 
-The service role runs from the initramfs (no `root=`). Its rootfs contains:
+The service role runs from its own initramfs (`initramfs.service.cpio.gz`,
+embedded in `Image.service`) and has no `root=` in the normal service-VM
+configuration. Its root contains:
 
 ```
-/init                       role-aware or service-only shell init
+/etc/murus-role             text `service`
+/init                       service-only shell init (service-vm/rootfs/init)
 /bin/busybox                static BusyBox; applet symlinks in /bin and /sbin
 /usr/bin/murus-service      static service-VM backend daemon (blk/net/vsock)
-/usr/bin/vsock-test         static ADAS vsock smoke test (guests repo)
-/rootfs.ext2                ext2 image loaded into the daemon's 64 MiB RAM disk
+/rootfs.ext2                service rootfs.ext2 loaded into the daemon's 64 MiB RAM disk
 ```
 
-The same layout is present in the ext2 rootfs image produced by the `guests`
-build. `/init` starts `/usr/bin/murus-service` after `[service] linux booted`
-if it is executable; otherwise it sleeps. The daemon requires `/dev/mem`; the
-kernel profile enables `CONFIG_DEVMEM=y` and disables
-`CONFIG_STRICT_DEVMEM` (`# CONFIG_STRICT_DEVMEM is not set`).
+The matching `rootfs.service.ext2` contains the same userspace payload and the
+`service` marker, but no guest test binaries. Guest1/guest2 images separately
+carry their own `/init`, tests and rootfs, so the old single rootfs mixing is
+removed. `/init` starts `/usr/bin/murus-service` only after the role marker,
+`[service] linux booted`, and a `murus.virtio=` command-line check; otherwise
+it stays alive. The daemon requires `/dev/mem`; the kernel profile enables
+`CONFIG_DEVMEM=y` and disables `CONFIG_STRICT_DEVMEM`
+(`# CONFIG_STRICT_DEVMEM is not set`).

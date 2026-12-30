@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: 2026 Murus contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Service-VM-only /init. The shared common Image uses guests/rootfs/init,
-# which selects the role from "murus.role=service" on the kernel command line.
-# This separate entry point is used when the service VM is assembled on its
-# own (for example with the service-only rootfs/initramfs variant).
+# Service-VM-only /init. The service role image ships the service rootfs and
+# /usr overlay plus /usr/bin/murus-service; guest test and console payloads are
+# not part of this image. The shared Image (transitional compatibility build)
+# still uses guests/rootfs/init, which selects a role from the kernel command
+# line.
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
@@ -15,24 +16,66 @@ mount -n -t sysfs sysfs /sys 2>/dev/null || true
 mount -n -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mount -n -t tmpfs tmpfs /tmp 2>/dev/null || true
 
-# The kernel may warn about opening /dev/console early; make sure PID 1 and
-# the service daemon logs are visible on the PL011 when it exists.
 if [ -c /dev/ttyAMA0 ]; then
     exec >/dev/ttyAMA0 2>&1
 fi
 
+role=service
+if [ -r /etc/murus-role ]; then
+    read -r role < /etc/murus-role || true
+fi
+
+rootdev=
+console_shell=0
+if [ -r /proc/cmdline ]; then
+    read -r cmdline < /proc/cmdline || cmdline=
+    for arg in $cmdline; do
+        case "$arg" in
+            root=/dev/vd*|murus.root=/dev/vd*)
+                rootdev=${arg#*=}
+                ;;
+            murus.console=shell)
+                console_shell=1
+                ;;
+        esac
+    done
+fi
+
+if [ -n "$rootdev" ] && [ ! -e /etc/murus-rootfs ] && [ -b "$rootdev" ]; then
+    if mount -n "$rootdev" /mnt 2>/dev/null && [ -x /mnt/init ]; then
+        echo "switching to virtio-blk rootfs $rootdev"
+        exec switch_root /mnt /init
+    fi
+    umount /mnt 2>/dev/null || true
+fi
+
+echo "murus-role: $role"
 echo "[service] linux booted"
 
-# The compiled virtio backend process (virtio-mmio register emulation and
-# virtqueue handling) is overlaid at /usr/bin/murus-service by the guests
-# build. /usr/bin is kept separate so the service rootfs can be assembled
-# without a placeholder binary.
-if [ -x /usr/bin/murus-service ]; then
+if [ "$console_shell" -eq 1 ]; then
+    echo "interactive console on ttyAMA0"
+    if [ -x /usr/bin/murus-service ]; then
+        /usr/bin/murus-service &
+    fi
+    if [ -c /dev/ttyAMA0 ]; then
+        while :; do
+            /bin/busybox setsid /bin/busybox cttyhack sh -i </dev/ttyAMA0 >/dev/ttyAMA0 2>&1
+            echo "shell exited; respawning" >/dev/ttyAMA0
+            sleep 1
+        done
+    else
+        echo "ttyAMA0 unavailable"
+    fi
+fi
+
+# The daemon is the service backend: exec only when the command line
+# advertises virtio devices it can serve. Otherwise stay alive as PID 1.
+if [ -x /usr/bin/murus-service ] && grep -q 'murus.virtio=' /proc/cmdline 2>/dev/null; then
     echo "[service] starting /usr/bin/murus-service"
     exec /usr/bin/murus-service
 fi
 
-# No systemd: stay alive as PID 1 once the backend is absent or exits.
+echo "service VM staying alive"
 while :; do
     sleep 3600
 done
