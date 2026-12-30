@@ -20,7 +20,7 @@ and `docs/murus-archive/design/toolchain-setup.md`.
 
 
 Inputs for the Murus service-VM user space: the static BusyBox configuration,
-the service-only `/init`, and the M3 service-VM backend daemon. The actual
+the service-only `/init`, and the service-VM backend daemon. The actual
 kernel, initramfs and image assembly scripts live in the sibling `guests`
 repository; this repository supplies the BusyBox binary and the service-VM
 `/usr` overlay used by that build.
@@ -52,7 +52,7 @@ the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
 - `rootfs/init` — service-VM init. Mounts proc/sys/dev/tmpfs, prints
   `[service] linux booted`, execs `/usr/bin/murus-service` when present, and
   otherwise sleeps (PID 1 never exits; no systemd).
-- `daemon/murus-service.c` — M3 service-VM backend. Maps the three virtio-mmio
+- `daemon/murus-service.c` — service-VM backend. Maps the three virtio-mmio
   register pages (`blk`, `net`, `vsock`) and the peer ADAS RAM via `/dev/mem`,
   loads `/rootfs.ext2` into a 64 MiB RAM disk, and serves virtio-blk,
   virtio-net (ARP and ICMP echo for internal peer `10.0.2.2`) and virtio-vsock
@@ -81,14 +81,14 @@ the BusyBox configuration and BusyBox itself remain GPL-2.0-only.
   SIGBUS/SIGSEGV diagnostics (fault address, PC, current step and whether the
   address is in peer RAM or an MMIO/notify page). Licensed Apache-2.0.
 - `rootfs/usr/bin/README.md` — explains that `/usr/bin/murus-service` is the
-  backend path. The compiled daemon is supplied as `tarball/m3/murus-service`
+  backend path. The compiled daemon is supplied as `tarball/artifacts/murus-service`
   and overlaid into both the rootfs and the initramfs by the `guests` build;
   no shell-script placeholder is shipped.
 - `scripts/build-busybox.sh` — verifies/downloads the BusyBox tarball, installs
   the tracked config, builds static aarch64 BusyBox and writes
-  `tarball/m3/busybox` in the workspace.
+  `tarball/artifacts/busybox` in the workspace.
 - `scripts/build-service.sh` — compiles the static backend daemon to
-  `tarball/m3/murus-service`.
+  `tarball/artifacts/murus-service`.
 
 ## Build
 
@@ -103,11 +103,11 @@ service-vm/scripts/build-service.sh
 
 Environment overrides: `BUSYBOX_SRC`, `BUSYBOX_TARBALL`, `OUT_DIR`,
 `BUILD_DIR`, `JOBS`, `CROSS_COMPILE`. The result is a statically linked
-aarch64 ELF; confirm with `file tarball/m3/busybox` ("statically linked").
+aarch64 ELF; confirm with `file tarball/artifacts/busybox` ("statically linked").
 
 The backend daemon is compiled from `daemon/murus-service.c` with a static
 aarch64 toolchain. `service-vm/scripts/build-service.sh` does this and writes
-`tarball/m3/murus-service`; `guests/scripts/build-all.sh` invokes it by default
+`tarball/artifacts/murus-service`; `guests/scripts/build-all.sh` invokes it by default
 (use `SKIP_SERVICE=1` and `SERVICE_BINARY` to supply a prebuilt binary).
 The service-VM userspace is **musl** static (`busybox` and `murus-service`),
 not the glibc sysroot. Provide an aarch64 musl cross toolchain and point
@@ -120,19 +120,19 @@ service-vm/scripts/build-service.sh
 ```
 
 The scripts prefer a musl `CROSS_COMPILE` when it is on `PATH`; the workspace
-artifacts and the untracked `tarball/m3/SHA256SUMS` record the resulting musl binaries. The
+artifacts and the untracked `tarball/artifacts/SHA256SUMS` record the resulting musl binaries. The
 CI and this workspace can install a minimal Alpine v3.20 musl 1.2.5 sysroot
 with `guests/scripts/install-musl-toolchain.sh`, which creates the
 `aarch64-linux-musl-gcc` wrapper used by these scripts.
 
-## Service-VM backend layout (M3)
+## Service-VM backend layout
 
 The service role runs from the initramfs (no `root=`). Its rootfs contains:
 
 ```
 /init                       role-aware or service-only shell init
 /bin/busybox                static BusyBox; applet symlinks in /bin and /sbin
-/usr/bin/murus-service      static M3 backend daemon (blk/net/vsock)
+/usr/bin/murus-service      static service-VM backend daemon (blk/net/vsock)
 /usr/bin/vsock-test         static ADAS vsock smoke test (guests repo)
 /rootfs.ext2                ext2 image loaded into the daemon's 64 MiB RAM disk
 ```

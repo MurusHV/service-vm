@@ -44,4 +44,4 @@ service-vm/scripts/build-busybox.sh
 The script verifies `busybox-1.36.1.sha256`, extracts the upstream tarball to
 `tarball/build/busybox-1.36.1` if needed, copies the tracked config over
 `.config`, runs `oldconfig` and `make`, and installs the static binary as
-`tarball/m3/busybox`. The tarball and build tree are not tracked.
+`tarball/artifacts/busybox`. The tarball and build tree are not tracked.

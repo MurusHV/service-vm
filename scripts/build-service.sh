@@ -10,7 +10,7 @@ set -euo pipefail
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 WORKSPACE_ROOT=${WORKSPACE_ROOT:-$(CDPATH= cd -- "$REPO_ROOT/.." && pwd)}
-OUT_DIR=${OUT_DIR:-$WORKSPACE_ROOT/tarball/m3}
+OUT_DIR=${OUT_DIR:-$WORKSPACE_ROOT/tarball/artifacts}
 OUT=${OUT:-$OUT_DIR/murus-service}
 SOURCE=${SOURCE:-$REPO_ROOT/daemon/murus-service.c}
 CROSS_COMPILE=${CROSS_COMPILE:-}

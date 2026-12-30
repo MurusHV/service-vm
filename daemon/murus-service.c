@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Murus contributors
 // SPDX-License-Identifier: Apache-2.0
 /*
- * Murus M3 service VM backend.
+ * Murus service VM backend.
  *
  * The service VM is a Linux guest. This daemon maps the virtio-mmio register
  * pages read-write and the peer ADAS VM's RAM through /dev/mem. For each
@@ -833,7 +833,7 @@ static void host_backend_init(void) {
             host_mac[i] = devices[DEV_NET].regs[REG_CONFIG + i];
         }
     }
-    /* M4 host net: the service VM sees its QEMU virtio-net-pci NIC as eth0.
+    /* Host net: the service VM sees its QEMU virtio-net-pci NIC as eth0.
      * We bridge raw Ethernet frames, so no IP/DHCP configuration is needed;
      * the interface only has to be administratively up for AF_PACKET TX. */
     struct ifreq ifr;
@@ -877,9 +877,9 @@ static void host_backend_init(void) {
 }
 
 static void load_ramdisk(void) {
-    /* M4 host backend: a PCIe virtio-blk device exported by QEMU appears as
+    /* Host backend: a PCIe virtio-blk device exported by QEMU appears as
      * /dev/vda in the service VM. Prefer it when present; otherwise fall back
-     * to the M3 RAM disk used on configurations without host PCIe. */
+     * to the RAM disk used on configurations without host PCIe. */
     host_blk_fd = open("/dev/vda", O_RDWR);
     if (host_blk_fd >= 0) {
         fprintf(stderr, "[murus-service] host blk backend /dev/vda\n");
