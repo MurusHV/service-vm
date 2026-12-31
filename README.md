@@ -5,7 +5,7 @@
 
 ## Workspace checkout
 
-The complete Phase 1 workspace (six repositories) is described by the
+The complete Phase 1 / Phase 1.5 workspace (six repositories) is described by the
 [`manifest`](https://github.com/MurusHV/manifest) repository:
 
 ```sh
@@ -24,7 +24,10 @@ the service-only `/init`, and the service-VM backend daemon. The actual
 kernel, initramfs and image assembly scripts live in the sibling `guests`
 repository; this repository supplies the BusyBox binary, the service-only
 `/init` and the service-VM `/usr` overlay used only by the service role
-image. Guest1/guest2 images consume no service overlay or daemon.
+image. Guest1/guest2 images consume no service overlay or daemon. The
+service-role image (`Image.service` / `service-linux.img`) is complete for the
+QEMU form under the Phase 1.5 role split (ADR-019 / M7); real-board integration
+and image signing remain Phase 2.
 
 BusyBox itself is consumed as the pinned upstream 1.36.1 tarball (no fork
 repository). See [`busybox/README.md`](busybox/README.md) for the config
